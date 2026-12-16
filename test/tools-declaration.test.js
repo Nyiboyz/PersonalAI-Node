@@ -191,7 +191,7 @@ after(async () => {
 });
 
 test("declaration: tools + connectors exact public shape, no secrets", async () => {
-  assert.equal(mod.VERSION, "3.6.1");
+  assert.equal(mod.VERSION, "3.7.0");
   const declaration = mod._publicDeclaration(await mod._refreshDeclaration(mod._nodeIdentity(), { force: true }));
   assert.ok(Array.isArray(declaration.tools) && declaration.tools.length >= 16);
   for (const tool of declaration.tools)
@@ -239,13 +239,13 @@ test("declaration: tools + connectors exact public shape, no secrets", async () 
   assert.equal(mod._effectiveToolPolicy("sandbox_run", {}), "ask", "missing payload policy falls back to local");
   assert.equal(mod._effectiveToolPolicy("sandbox_run", { sandbox_run: "bogus" }), "ask", "invalid payload policy ignored");
 
-  // The heartbeat itself carries tools/connectors + v3.6.1.
+  // The heartbeat itself carries tools/connectors + v3.7.0.
   mod._startBridge(bridgeOpts());
   try {
     const heartbeat = await waitFor(
       () => worker.heartbeats.find((h) => h.nodeId === NODE_ID && Array.isArray(h.tools)),
       "heartbeat with tools declaration");
-    assert.equal(heartbeat.version, "3.6.1");
+    assert.equal(heartbeat.version, "3.7.0");
     assert.ok(heartbeat.tools.some((t) => t.id === "calculator"));
     assert.ok(heartbeat.connectors.some((c) => c.id === connectorId && c.status === "ready"));
     assert.ok(!JSON.stringify(heartbeat).includes("super-secret-value-123"));

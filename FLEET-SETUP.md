@@ -102,6 +102,15 @@ carries the declaration:
   once tools are cached, `available` for a plugin starter you have
   not imported yet). Connector URLs/commands/headers are never
   declared.
+- While a job runs (v3.7.0), the busy heartbeat (every 10s) also
+  carries `progress: {jobId, type, phase, tokens, elapsedMs, model, at}`
+  — phase is `starting` / `waiting-first-token` / `generating` /
+  `tool` / `waiting-approval`, tokens is the live generated-token
+  count. The result report includes `stats: {model, elapsedMs,
+  firstTokenMs, tokensPerSec, evalTokens, …}` for chat jobs. A local
+  model that produces no token for `OLLAMA_STALL_TIMEOUT_MS`
+  (default 120s) is aborted and the job fails with a clear
+  `MODEL_STALLED` message instead of hanging.
 - Tools/connectors are computed live on every heartbeat, so adding a
   custom tool, changing a policy, or running Discover shows up in
   the Worker within one heartbeat — no restart needed.

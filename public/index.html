@@ -27,11 +27,11 @@ aside.collapsed{width:72px;flex-basis:72px}aside.collapsed .label,aside.collapse
 .orb{width:42px;height:42px;border-radius:50%;flex:0 0 42px;background:conic-gradient(from 40deg,var(--accent),var(--accent2),var(--accent));animation:spin 9s linear infinite;box-shadow:0 6px 22px var(--accent)}
 .brand b{font-size:18px}.brand small{display:block;color:var(--muted)}
 nav{display:grid;gap:3px}
-nav button{display:flex;align-items:center;gap:11px;width:100%;text-align:left;background:none;border:0;color:var(--muted);padding:10px 12px;border-radius:12px;cursor:pointer;font:inherit;position:relative;transition:.2s}
+nav button{display:flex;align-items:center;gap:11px;width:100%;min-height:44px;text-align:left;background:none;border:0;color:var(--muted);padding:10px 12px;border-radius:12px;cursor:pointer;font:inherit;position:relative;transition:.2s}
 nav button:hover{background:var(--card2);color:var(--text);transform:translateX(2px)}
 nav button.active{background:linear-gradient(90deg,var(--accent),var(--accent2));color:#fff;font-weight:650;box-shadow:0 8px 20px rgba(0,0,0,.25)}
 .themes{display:flex;gap:7px;padding:14px 8px;flex-wrap:wrap}
-.themes button{width:24px;height:24px;border-radius:50%;border:2px solid var(--border);cursor:pointer;padding:0}
+.themes button{width:40px;height:40px;flex:0 0 40px;border-radius:50%;border:2px solid var(--border);cursor:pointer;padding:0}
 .themes button.on{border-color:var(--text);transform:scale(1.15)}
 main{flex:1;min-width:0;padding:22px clamp(14px,3vw,36px) 90px;animation:rise .35s ease}
 .topbar{display:flex;align-items:center;gap:12px;margin-bottom:18px;flex-wrap:wrap}
@@ -39,12 +39,12 @@ main{flex:1;min-width:0;padding:22px clamp(14px,3vw,36px) 90px;animation:rise .3
 .spacer{flex:1}.muted{color:var(--muted)}.small{font-size:13px}
 .card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:18px;backdrop-filter:blur(14px);animation:rise .35s ease;margin-bottom:14px}
 .card:hover{border-color:var(--accent)}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
-.btn{background:linear-gradient(90deg,var(--accent),var(--accent2));color:#fff;border:0;border-radius:12px;padding:10px 16px;cursor:pointer;font:inherit;font-weight:650;transition:.2s;box-shadow:0 8px 20px rgba(0,0,0,.22)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(260px,100%),1fr));gap:14px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:44px;background:linear-gradient(90deg,var(--accent),var(--accent2));color:#fff;border:0;border-radius:12px;padding:10px 16px;text-decoration:none;cursor:pointer;font:inherit;font-weight:650;transition:.2s;box-shadow:0 8px 20px rgba(0,0,0,.22)}
 .btn:hover{transform:translateY(-1px)}.btn:disabled{opacity:.55;transform:none}
 .btn.ghost{background:var(--card2);color:var(--text);box-shadow:none;border:1px solid var(--border)}
 .btn.danger{background:linear-gradient(90deg,#e63a5c,#ff7a5c)}
-input,select,textarea{width:100%;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:12px;padding:11px 13px;font:inherit;margin:5px 0 12px}
+input,select,textarea{width:100%;max-width:100%;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:12px;padding:11px 13px;font:inherit;font-size:16px;margin:5px 0 12px}/* 16px everywhere: iOS never zoom-on-type */
 input:focus,select:focus,textarea:focus{outline:2px solid var(--accent);border-color:transparent}
 label{font-size:13px;color:var(--muted);font-weight:600}
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.row>*{flex:1}.row>.btn,.row>button{flex:0 0 auto}
@@ -54,7 +54,7 @@ label{font-size:13px;color:var(--muted);font-weight:600}
 .error{border-color:#e63a5c}
 .chat-wrap{display:grid;grid-template-columns:270px 1fr;gap:14px;align-items:start}
 .history{max-height:72vh;overflow-y:auto}
-.history button{display:block;width:100%;text-align:left;background:none;border:0;color:var(--text);padding:10px;border-radius:10px;cursor:pointer;font:inherit}
+.history button{display:block;width:100%;min-height:44px;text-align:left;background:none;border:0;color:var(--text);padding:10px;border-radius:10px;cursor:pointer;font:inherit}
 .history button:hover,.history button.on{background:var(--card2)}
 .messages{display:grid;gap:12px;max-height:62vh;overflow-y:auto;padding:4px}
 .msg{max-width:86%;padding:13px 16px;border-radius:18px;white-space:pre-wrap;word-break:break-word;animation:rise .3s ease;line-height:1.55}
@@ -63,7 +63,7 @@ label{font-size:13px;color:var(--muted);font-weight:600}
 .msg img{max-width:100%;border-radius:12px;margin-top:8px}
 .composer{display:flex;gap:10px;align-items:flex-end;margin-top:12px}
 .composer textarea{flex:1;margin:0;resize:vertical;min-height:52px}
-.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:14px}
+.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(200px,100%),1fr));gap:14px}
 .gallery img{width:100%;border-radius:14px;transition:.25s}.gallery img:hover{transform:scale(1.03)}
 pre{background:rgba(0,0,0,.35);color:#e8ffe8;padding:14px;border-radius:12px;overflow:auto;max-height:420px;white-space:pre-wrap}
 table{width:100%;border-collapse:collapse}td,th{padding:9px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
@@ -72,8 +72,64 @@ table{width:100%;border-collapse:collapse}td,th{padding:9px;border-bottom:1px so
 .thinking i:nth-child(2){animation-delay:.15s}.thinking i:nth-child(3){animation-delay:.3s}
 @keyframes bounce{0%,100%{transform:translateY(0)}50%{transform:translateY(-6px)}}
 @media(max-width:900px){.chat-wrap{grid-template-columns:1fr}.history{max-height:180px}}
+/* ---- v3.7.0 responsive + chat/dashboard/toast/modal ---- */
+html,body{max-width:100%;overflow-x:clip}
+main,.card,.grid>*,.row>*,.chat-wrap>*{min-width:0}
+.card{overflow-wrap:anywhere}
+img,video{max-width:100%;height:auto}
+code{overflow-wrap:anywhere;word-break:break-word}
+pre{max-width:100%}
+input[type=checkbox]{width:22px;height:22px;min-height:22px;accent-color:var(--accent);vertical-align:middle}
+.help{color:var(--muted);font-size:13px;line-height:1.5;margin:-6px 0 12px}
+.topbar{position:sticky;top:0;z-index:15;padding:10px 0;background:linear-gradient(180deg,var(--bg) 72%,transparent);backdrop-filter:blur(10px)}
+.stat-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(210px,100%),1fr));gap:14px}
+.stat h2{margin:4px 0;font-size:28px}.stat p{margin:0;color:var(--muted)}
+.kv{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--border);flex-wrap:wrap}
+.kv b{text-align:right;overflow-wrap:anywhere}
+.chips{display:flex;gap:7px;flex-wrap:wrap;margin:8px 0}
+.msg .meta{margin-top:8px;font-size:12px;color:var(--muted);display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.msg.user .meta{color:rgba(255,255,255,.85)}
+.msg .md p{margin:0 0 8px}.msg .md p:last-child{margin-bottom:0}
+.msg .md ul,.msg .md ol{margin:4px 0 8px;padding-left:22px}
+.msg .md pre{background:rgba(0,0,0,.4);margin:8px 0}
+.msg .md code{background:rgba(0,0,0,.28);padding:1px 5px;border-radius:6px}
+.msg .md a{color:var(--accent2);overflow-wrap:anywhere}
+.msg.user .md a{color:#fff}
+.copy-btn{background:none;border:1px solid var(--border);color:inherit;border-radius:8px;min-height:32px;padding:3px 10px;cursor:pointer;font:inherit;font-size:12px}
+.live-stats{font-size:12px;color:var(--muted);margin-top:8px;display:flex;gap:10px;flex-wrap:wrap}
+.composer{position:sticky;bottom:0;padding:10px 0 calc(10px + env(safe-area-inset-bottom));background:linear-gradient(0deg,var(--bg) 78%,transparent)}
+.composer textarea{max-height:180px}
+#toasts{position:fixed;right:14px;bottom:calc(14px + env(safe-area-inset-bottom));z-index:80;display:grid;gap:9px;max-width:min(420px,calc(100vw - 28px))}
+.toast{background:var(--bg2);color:var(--text);border:1px solid var(--accent);border-radius:14px;padding:13px 16px;box-shadow:0 14px 40px rgba(0,0,0,.45);animation:rise .25s ease;overflow-wrap:anywhere;cursor:pointer;line-height:1.45}
+.toast.error{border-color:#e63a5c}
+.scrim{display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:19}
+.scrim.on{display:block}
+.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:90;display:flex;align-items:center;justify-content:center;padding:18px}
+.modal-sheet{position:relative;background:var(--bg2);color:var(--text);border:1px solid var(--border);border-radius:20px;max-width:640px;width:100%;max-height:88dvh;overflow-y:auto;padding:22px;animation:pop .22s ease;overflow-wrap:anywhere}
+.modal-x{position:absolute;top:-14px;right:-8px;width:44px;height:44px;border-radius:50%;border:1px solid var(--border);background:var(--accent);color:#fff;font-size:19px;cursor:pointer;box-shadow:0 8px 22px rgba(0,0,0,.4);z-index:2}
+.modal-sheet pre{white-space:pre-wrap}
+.history-toggle{display:none;width:100%;margin-top:10px}
 @media(max-width:760px){
-  aside{position:fixed;left:0;top:0;z-index:20;transform:translateX(-105%);transition:transform .3s;width:260px;flex-basis:260px}
+  .history .history-list{display:none}
+  .history.open .history-list{display:block}
+  .history-toggle{display:inline-flex}
+  .row{flex-direction:column;align-items:stretch}
+  .row>*{width:100%}
+  .row>.btn,.row>button{width:100%}
+  .composer{flex-direction:row}
+  .composer .btn{width:auto;flex:0 0 auto}
+  .modal-overlay{padding:0;align-items:stretch}
+  .modal-sheet{max-width:none;max-height:none;height:100dvh;border-radius:0;padding:22px 18px calc(22px + env(safe-area-inset-bottom))}
+  .modal-x{top:calc(10px + env(safe-area-inset-top));right:12px}
+  #toasts{left:14px;right:14px;max-width:none}
+  .card{padding:15px}
+  main{padding-left:12px;padding-right:12px}
+  .topbar h1{font-size:22px}
+  .msg{max-width:96%}
+}
+@media(max-width:760px){
+  aside{position:fixed;left:0;top:0;z-index:20;transform:translateX(-105%);transition:transform .3s;width:min(280px,86vw);flex-basis:auto;height:100dvh;padding-top:calc(18px + env(safe-area-inset-top))}
+  aside.collapsed{width:min(280px,86vw);flex-basis:auto}aside.collapsed .label,aside.collapsed .brand-text{display:block}
   aside.open{transform:none;box-shadow:0 0 60px rgba(0,0,0,.5)}
   input,select,textarea{font-size:16px} /* iOS no typing zoom */
   main{padding-top:14px}.msg{max-width:94%}
@@ -89,7 +145,7 @@ const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&
 const THEMES=[["midnight","🌌 Midnight","#7c6cff"],["aurora","🌠 Aurora","#2ee6a8"],["ocean","🌊 Ocean","#1fb6ff"],["forest","🌲 Forest","#8ee63a"],["sakura","🌸 Sakura","#ff5c93"],["light","☀️ Light","#5b5bd6"]];
 function setTheme(t){document.documentElement.dataset.theme=t;localStorage.setItem("pai-theme",t);renderThemeDots();}
 setTheme(localStorage.getItem("pai-theme")||(matchMedia("(prefers-color-scheme: light)").matches?"light":"midnight"));
-let state={user:null,settings:{aiName:"PersonalAI"},page:"chat",notice:"",error:"",
+let state={user:null,settings:{aiName:"PersonalAI"},page:"dashboard",notice:"",error:"",lastSent:"",streamAbort:null,streamConvId:null,
   conversations:[],conversation:null,models:null,personas:[],items:[],tools:[],connectors:[],starters:[]};
 async function api(method,path,body){
   const r=await fetch(path,{method,headers:{"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
@@ -97,8 +153,85 @@ async function api(method,path,body){
   if(!r.ok)throw new Error(data.error?.message||`Request failed (${r.status})`);
   return data;
 }
-function notice(msg,error=false){state.notice=msg;state.error=error;render();}
-const NAV=[["chat","💬","Chat"],["personas","🎭","Personas"],["memory","🧠","Memory"],["knowledge","📚","Knowledge"],["images","🎨","Images"],["tasks","⏰","Tasks"],["reminders","🔔","Reminders"],["prompts","📖","Prompts"],["tools","🧰","Tools"],["custom","🛠️","Custom Tools"],["connectors","🔌","Connectors"],["sandbox","💻","Sandbox"],["models","🤖","Models"],["users","👥","Users"],["usage","📊","Usage"],["audit","📜","Audit"],["settings","⚙️","Settings"]];
+// Toasts (v3.7.0): feedback without re-rendering the page (the old
+// notice() re-rendered everything, wiping typed forms/scroll/chat).
+function toast(msg,error=false){
+  let box=$("#toasts");
+  if(!box){box=document.createElement("div");box.id="toasts";document.body.appendChild(box);}
+  const el=document.createElement("div");
+  el.className="toast"+(error?" error":"");el.textContent=msg;el.setAttribute("role","status");
+  el.onclick=()=>el.remove();box.appendChild(el);
+  setTimeout(()=>el.remove(),error?8000:4500);
+}
+function notice(msg,error=false){toast(msg,error);}
+// Modal sheet: full-screen on mobile, X fixed at the top-right corner.
+function showModal(title,bodyHtml){
+  closeModal();
+  const overlay=document.createElement("div");overlay.className="modal-overlay";overlay.id="modal";
+  overlay.innerHTML=`<div class="modal-sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+    <button class="modal-x" aria-label="Close" onclick="closeModal()">✕</button>
+    <h3 style="margin-top:0;padding-right:48px">${esc(title)}</h3><div id="modal-body">${bodyHtml}</div></div>`;
+  overlay.addEventListener("click",e=>{if(e.target===overlay)closeModal();});
+  document.body.appendChild(overlay);
+  overlay.querySelector(".modal-x").focus();
+  return overlay;
+}
+function closeModal(){$("#modal")?.remove();}
+document.addEventListener("keydown",e=>{
+  if(e.key==="Escape"){closeModal();closeDrawer();}
+});
+function confirmModal(message){
+  return new Promise(resolve=>{
+    const overlay=showModal("Are you sure?",`<p>${esc(message)}</p>
+      <div class="row"><button class="btn ghost" id="modal-no">Cancel</button>
+      <button class="btn danger" id="modal-yes">Yes, delete</button></div>`);
+    overlay.querySelector("#modal-no").onclick=()=>{closeModal();resolve(false);};
+    overlay.querySelector("#modal-yes").onclick=()=>{closeModal();resolve(true);};
+    overlay.querySelector(".modal-x").onclick=()=>{closeModal();resolve(false);};
+  });
+}
+function promptModal(title,initial="{}"){
+  return new Promise(resolve=>{
+    const overlay=showModal(title,`<label>Arguments JSON</label>
+      <textarea id="modal-input" rows="6">${esc(initial)}</textarea>
+      <div class="row"><button class="btn ghost" id="modal-no">Cancel</button>
+      <button class="btn" id="modal-yes">▶ Run</button></div>`);
+    overlay.querySelector("#modal-no").onclick=()=>{closeModal();resolve(null);};
+    overlay.querySelector("#modal-yes").onclick=()=>{const v=overlay.querySelector("#modal-input").value;closeModal();resolve(v);};
+    overlay.querySelector(".modal-x").onclick=()=>{closeModal();resolve(null);};
+  });
+}
+// Safe markdown-lite for chat replies (escape first, then format).
+function mdLite(text){
+  const blocks=[];
+  let src=String(text??"").replace(/```(\w*)\n?([\s\S]*?)```/g,(m,lang,code)=>{
+    blocks.push(`<pre>${esc(code.replace(/\n$/,""))}</pre>`);return `\u0001${blocks.length-1}\u0001`;
+  });
+  const inline=t=>esc(t)
+    .replace(/`([^`]+)`/g,"<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g,"<b>$1</b>")
+    .replace(/(^|\W)\*([^\n*]+)\*/g,"$1<i>$2</i>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,'<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  const out=[];let list=null;
+  const closeList=()=>{if(list){out.push(`</${list}>`);list=null;}};
+  for(const line of src.split("\n")){
+    const block=/^\u0001(\d+)\u0001$/.exec(line.trim());
+    if(block){closeList();out.push(blocks[Number(block[1])]);continue;}
+    const heading=/^(#{1,3})\s+(.*)$/.exec(line);
+    const bullet=/^\s*[-•]\s+(.*)$/.exec(line);
+    const numbered=/^\s*\d+[.)]\s+(.*)$/.exec(line);
+    if(heading){closeList();out.push(`<p><b>${inline(heading[2])}</b></p>`);}
+    else if(bullet){if(list!=="ul"){closeList();list="ul";out.push("<ul>");}out.push(`<li>${inline(bullet[1])}</li>`);}
+    else if(numbered){if(list!=="ol"){closeList();list="ol";out.push("<ol>");}out.push(`<li>${inline(numbered[1])}</li>`);}
+    else if(!line.trim()){closeList();}
+    else{closeList();out.push(`<p>${inline(line)}</p>`);}
+  }
+  closeList();
+  return `<div class="md">${out.join("")}</div>`;
+}
+const isEmbedModel=name=>/embed|nomic|bge[-_]|mxbai|all-minilm/i.test(String(name));
+const fmtSecs=ms=>ms==null?"—":(ms/1000<10?(ms/1000).toFixed(1):Math.round(ms/1000))+"s";
+const NAV=[["dashboard","🏠","Dashboard"],["chat","💬","Chat"],["personas","🎭","Personas"],["memory","🧠","Memory"],["knowledge","📚","Knowledge"],["images","🎨","Images"],["tasks","⏰","Tasks"],["reminders","🔔","Reminders"],["prompts","📖","Prompts"],["tools","🧰","Tools"],["custom","🛠️","Custom Tools"],["connectors","🔌","Connectors"],["sandbox","💻","Sandbox"],["models","🤖","Models"],["users","👥","Users"],["usage","📊","Usage"],["audit","📜","Audit"],["settings","⚙️","Settings"]];
 function renderThemeDots(){
   const el=$("#themes");if(!el)return;
   el.innerHTML=THEMES.map(([id,name,color])=>`<button title="${name}" class="${document.documentElement.dataset.theme===id?"on":""}" style="background:${color}" onclick="setTheme('${id}')"></button>`).join("");
@@ -133,7 +266,7 @@ async function doSetup(){
     state.user=r.user;state.settings.aiName=$("#aiName").value||"PersonalAI";
     await loadModels();state.page="models";render();
     notice("Welcome! No model yet — pull a local model below or add a cloud key.");
-  }catch(e){notice(e.message,true);renderSetup();}
+  }catch(e){state.notice=e.message;state.error=true;renderSetup();}
 }
 function renderLogin(msg=""){
   $("#root").innerHTML=`<div class="center"><div class="card">
@@ -156,78 +289,263 @@ async function loadConversations(){state.conversations=(await api("GET","/api/co
 function targetOptions(selected="auto"){
   const m=state.models||{local:[],cloud:[]};
   return `<option value="auto" ${selected==="auto"?"selected":""}>Auto (${esc(state.settings.routing||"manual")})</option>`
-    +m.local.map(x=>`<option value="local:${esc(x.name)}" ${selected==="local:"+x.name?"selected":""}>🖥️ ${esc(x.name)}</option>`).join("")
+    +m.local.map(x=>isEmbedModel(x.name)
+      ?`<option value="local:${esc(x.name)}" disabled>🧲 ${esc(x.name)} (embeddings only — cannot chat)</option>`
+      :`<option value="local:${esc(x.name)}" ${selected==="local:"+x.name?"selected":""}>🖥️ ${esc(x.name)}</option>`).join("")
     +m.cloud.map(x=>`<option value="cloud:${x.id}" ${selected==="cloud:"+x.id?"selected":""}>☁️ ${esc(x.name)} · ${esc(x.model)}</option>`).join("");
 }
 function shell(content,title){
-  $("#root").innerHTML=`<div id="app">
+  $("#root").innerHTML=`<div class="scrim" id="scrim" onclick="closeDrawer()"></div><div id="app">
   <aside id="sidebar">
-    <div class="brand"><div class="orb"></div><div class="brand-text"><b>${esc(state.settings.aiName)}</b><small>VM Edition v3.3</small></div></div>
+    <div class="brand"><div class="orb"></div><div class="brand-text"><b>${esc(state.settings.aiName)}</b><small>VM Edition v3.7.0</small></div></div>
     <nav>${NAV.map(([id,icon,label])=>`<button class="${state.page===id?"active":""}" onclick="go('${id}')">${icon}<span class="label">${label}</span></button>`).join("")}</nav>
     <div class="themes" id="themes"></div>
     <div class="small muted" style="padding:0 8px">${esc(state.user.name)} · ${esc(state.user.role)}<br>
     <button class="btn ghost" style="margin-top:8px" onclick="doLogout()">Sign out</button></div>
   </aside>
   <main>
-    <div class="topbar"><button class="btn ghost" onclick="document.querySelector('#sidebar').classList.toggle('open');document.querySelector('#sidebar').classList.toggle('collapsed')">☰</button>
+    <div class="topbar"><button class="btn ghost" aria-label="Menu" onclick="toggleSidebar()">☰</button>
     <h1>${esc(title)}</h1><div class="spacer"></div>
-    <span class="badge ${state.models?.hasModel?"ok":"warn"}">${state.models?.hasModel?"● Model ready":"● No model yet"}</span></div>
+    <button class="badge ${state.models?.hasModel?"ok":"warn"}" style="cursor:pointer;min-height:36px" onclick="go('models')" title="Open Model Manager">${state.models?.hasModel?"● Model ready":"● No model yet"}</button></div>
     ${state.notice?`<div class="notice ${state.error?"error":""}">${esc(state.notice)}</div>`:""}
     ${content}
   </main></div>`;
   renderThemeDots();
   state.notice="";state.error=false;
 }
-async function go(page){state.page=page;state.items=[];render();}
-// ---------- Chat ----------
+function toggleSidebar(){
+  const bar=$("#sidebar");if(!bar)return;
+  if(innerWidth<=760){bar.classList.toggle("open");$("#scrim")?.classList.toggle("on",bar.classList.contains("open"));}
+  else bar.classList.toggle("collapsed");
+}
+function closeDrawer(){$("#sidebar")?.classList.remove("open");$("#scrim")?.classList.remove("on");}
+async function go(page){closeDrawer();state.page=page;state.items=[];await render();window.scrollTo(0,0);}
+// ---------- Dashboard ----------
+async function renderDashboard(){
+  const [status,models,bridge] = await Promise.all([
+    api("GET","/api/status").catch(()=>null),
+    api("GET","/api/models").catch(()=>null),
+    api("GET","/api/bridge/status").then(r=>r.bridge).catch(()=>null)
+  ]);
+  if(models)state.models=models;
+  const cfg=models?.chatConfig||status?.chatConfig||{};
+  const warm=models?.warmup||status?.warmup||{};
+  const loaded=models?.loaded||[];
+  const local=models?.local||[];
+  shell(`
+  ${!models?.hasModel?`<div class="notice error">⚠️ <b>No chat model yet.</b> Pull a local model (recommended for 8 GB RAM: <b>qwen3:4b</b>) or add a cloud API key — chat cannot answer until then.
+    <br><button class="btn" style="margin-top:10px" onclick="go('models')">🤖 Open Model Manager</button></div>`:""}
+  <div class="stat-grid">
+    <div class="card stat"><p>🖥️ Ollama (local AI)</p><h2>${models?.ollamaOnline?"Online":"Offline"}</h2>
+      <p>${local.length} model(s) installed${loaded.length?` · loaded now: ${loaded.map(m=>esc(m.name)).join(", ")}`:" · none loaded in RAM"}</p></div>
+    <div class="card stat"><p>🔥 Model warm-up</p><h2>${esc(warm.status||"—")}</h2>
+      <p>${warm.model?esc(warm.model):"No warm model"}${warm.elapsedMs!=null?` · ${fmtSecs(warm.elapsedMs)}`:""}${warm.error?`<br>${esc(warm.error)}`:""}</p></div>
+    <div class="card stat"><p>☁️ Cloud providers</p><h2>${models?.cloud?.length||0}</h2>
+      <p>${models?.cloud?.length?models.cloud.map(p=>esc(p.name+" · "+p.model)).join("<br>"):"None — local only is fine"}</p></div>
+    <div class="card stat"><p>💬 Conversations</p><h2>${state.conversations.length}</h2>
+      <p>${state.conversations[0]?esc(state.conversations[0].title):"No chats yet"}</p></div>
+  </div>
+  <div class="card"><h3>⚡ Chat speed settings (this Node)</h3>
+    <div class="kv"><span>Thinking (qwen3)</span><b>OFF — fast direct answers</b></div>
+    <div class="kv"><span>Context window (num_ctx)</span><b>${cfg.numCtx??"—"} tokens</b></div>
+    <div class="kv"><span>Max reply (num_predict)</span><b>${cfg.numPredict??"—"} tokens</b></div>
+    <div class="kv"><span>Keep model in RAM (keep_alive)</span><b>${esc(cfg.keepAlive??"—")}</b></div>
+    <div class="kv"><span>Stuck protection</span><b>Stop if no token for ${cfg.stallMs?Math.round(cfg.stallMs/1000):120}s</b></div>
+    <div class="kv"><span>History sent to model</span><b>newest ${cfg.historyMaxMessages??24} messages, trimmed to fit</b></div>
+    <p class="help" style="margin-top:10px">These come from <code>.env</code> next to docker-compose.yml
+    (<code>OLLAMA_NUM_CTX</code>, <code>OLLAMA_NUM_PREDICT</code>, <code>OLLAMA_KEEP_ALIVE</code>,
+    <code>OLLAMA_STALL_TIMEOUT_MS</code>). Bigger context/reply = slower on CPU. After editing .env,
+    restart the stack from your GUI/SSH so the app container picks it up.</p>
+    <div class="chips">${local.map(m=>`<span class="badge ${loaded.some(l=>l.name===m.name)?"ok":""}">${isEmbedModel(m.name)?"🧲":"🤖"} ${esc(m.name)}${loaded.some(l=>l.name===m.name)?" · loaded":""}</span>`).join("")||'<span class="muted">No local models installed.</span>'}</div>
+  </div>
+  <div class="card"><h3>🌉 Node / Fleet</h3>
+    <div class="kv"><span>Node</span><b>${esc(state.node?.name||"—")} <span class="muted">(${esc(state.node?.id||"")})</span></b></div>
+    <div class="kv"><span>Wake bridge</span><b>${bridge?(bridge.configured?(bridge.running?"Polling Worker":"Configured, not polling"):"Not configured (standalone)"):"Owner/admin only"}</b></div>
+    ${bridge?.lastJob?`<div class="kv"><span>Last bridge job</span><b>${esc(bridge.lastJob.type)} · ${esc(bridge.lastJob.status)}${bridge.lastJob.progress?` · ${bridge.lastJob.progress.tokens||0} tokens`:""}</b></div>`:""}
+    <div class="row" style="margin-top:12px">
+      <button class="btn" onclick="go('chat')">💬 Chat</button>
+      <button class="btn ghost" onclick="go('models')">🤖 Models</button>
+      <button class="btn ghost" onclick="go('tools')">🧰 Tools</button>
+      <button class="btn ghost" onclick="go('settings')">⚙️ Settings</button>
+    </div></div>
+  ${state.conversations.length?`<div class="card"><h3>Recent chats</h3>
+    ${state.conversations.slice(0,6).map(x=>`<button class="btn ghost" style="width:100%;justify-content:flex-start;margin-bottom:8px" onclick="openChatFromDash('${x.id}')">💬 ${esc(x.title)} <span class="muted">· ${x.messages} messages</span></button>`).join("")}</div>`:""}
+  `,"Dashboard");
+}
+async function openChatFromDash(id){state.page="chat";await openChat(id);}
+// ---------- Chat (streaming, v3.7.0) ----------
+function msgMeta(m){
+  const meta=m.meta||{};
+  const bits=[];
+  if(meta.model)bits.push("🤖 "+esc(meta.model));
+  if(meta.elapsedMs!=null)bits.push("⏱ "+fmtSecs(meta.elapsedMs));
+  if(meta.tokensPerSec)bits.push(meta.tokensPerSec+" tok/s");
+  if(meta.evalTokens)bits.push(meta.evalTokens+" tokens");
+  if(m.toolsUsed?.length)bits.push("🧰 "+esc(m.toolsUsed.join(", ")));
+  return bits.length?`<div class="meta"><span>${bits.join(" · ")}</span></div>`:"";
+}
+function renderMsg(m,i){
+  const images=(m.content||"").match(/\/api\/images\/[a-f0-9-]+\/file/g)||[];
+  return `<div class="msg ${m.role}">${mdLite(m.content)}${images.map(src=>`<img src="${src}" alt="generated image">`).join("")}
+    ${m.role==="assistant"?msgMeta(m)+`<div class="meta"><button class="copy-btn" onclick="copyMsg(${i})">📋 Copy</button></div>`:""}</div>`;
+}
+async function copyMsg(i){
+  const text=state.conversation?.messages?.[i]?.content||"";
+  try{await navigator.clipboard.writeText(text);toast("Copied.");}
+  catch{showModal("Copy reply",`<textarea rows="10" readonly>${esc(text)}</textarea>`);}
+}
 async function renderChat(){
   if(!state.personas.length)state.personas=(await api("GET","/api/personas")).items;
   const c=state.conversation;
   shell(`<div class="chat-wrap">
-    <div class="card history"><button class="btn" style="width:100%" onclick="newChat()">＋ New chat</button>
+    <div class="card history" id="history-card"><button class="btn" style="width:100%" onclick="newChat()">＋ New chat</button>
+      <button class="btn ghost history-toggle" onclick="document.querySelector('#history-card').classList.toggle('open')">🗂 Chat history (${state.conversations.length})</button>
+      <div class="history-list">
       ${state.conversations.map(x=>`<button class="${c?.id===x.id?"on":""}" onclick="openChat('${x.id}')">${esc(x.title)}<br><small class="muted">${x.messages} messages</small></button>`).join("")||'<p class="muted">No chats yet.</p>'}
+      </div>
     </div>
     <div class="card">
-      <div class="row"><div><label>Model (local / cloud)</label><select id="target">${targetOptions(c?.target||localStorage.getItem("pai-target")||"auto")}</select></div>
+      <div class="row"><div><label>Model (local / cloud)</label><select id="target">${targetOptions(c?.target||localStorage.getItem("pai-target")||"auto")}</select>
+      <p class="help">Auto picks the best local chat model. Embedding models cannot chat. Smaller model = much faster on CPU.</p></div>
       <div><label>Persona</label><select id="persona"><option value="">None</option>${state.personas.map(p=>`<option value="${p.id}" ${c?.personaId===p.id?"selected":""}>${esc(p.name)}</option>`).join("")}</select></div>
-      <label style="flex:0 0 auto"><input type="checkbox" id="useTools" checked style="width:auto"> Tools</label></div>
-      <div class="messages" id="messages">
-        ${c?c.messages.map(m=>`<div class="msg ${m.role}">${esc(m.content).replace(/(\/api\/images\/[a-f0-9-]+\/file)/g,'<img src="$1" alt="image">')}${m.toolsUsed?.length?`<div class="small muted">🧰 ${esc(m.toolsUsed.join(", "))}</div>`:""}</div>`).join("")
-          :`<div class="msg assistant">Hi, I'm ${esc(state.settings.aiName)} 👋 Ask anything — I can search, use your library, run sandbox code, browse, generate images and use your custom tools (dangerous ones ask approval first).</div>`}
+      <label style="flex:0 0 auto"><input type="checkbox" id="useTools" checked> Tools</label></div>
+      <div class="messages" id="messages" aria-live="polite">
+        ${c?c.messages.map(renderMsg).join("")
+          :`<div class="msg assistant">${mdLite(`Hi, I'm ${state.settings.aiName} 👋 Ask anything — I can search, use your library, run sandbox code, browse, generate images and use your custom tools (dangerous ones ask approval first).`)}</div>`}
       </div>
       <div id="approval"></div>
-      <div class="composer"><textarea id="message" placeholder="Message ${esc(state.settings.aiName)}…" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat()}"></textarea>
+      <div class="composer"><textarea id="message" rows="2" placeholder="Message ${esc(state.settings.aiName)}…" aria-label="Message"
+        oninput="this.style.height='auto';this.style.height=Math.min(180,this.scrollHeight)+'px'"
+        onkeydown="if(event.key==='Enter'&&!event.shiftKey&&innerWidth>760){event.preventDefault();sendChat()}"></textarea>
+      <button class="btn danger" id="stopBtn" style="display:none" onclick="stopChat()">⏹ Stop</button>
       <button class="btn" id="sendBtn" onclick="sendChat()">Send</button></div>
+      <p class="help">Replies stream token-by-token. ⏱ time and tok/s show under each answer. If no token arrives for 120s the Node stops the model and explains why instead of hanging.</p>
     </div></div>`,"Chat");
   const box=$("#messages");if(box)box.scrollTop=box.scrollHeight;
 }
 function newChat(){state.conversation=null;render();}
-async function openChat(id){state.conversation=(await api("GET",`/api/conversations/${id}`)).conversation;render();}
-async function sendChat(){
-  const message=$("#message").value.trim();if(!message)return;
-  const target=$("#target").value;localStorage.setItem("pai-target",target);
-  $("#sendBtn").disabled=true;
-  $("#messages").innerHTML+=`<div class="msg user">${esc(message)}</div><div class="msg assistant" id="thinking">💭 Thinking <span class="thinking"><i></i><i></i><i></i></span></div>`;
-  $("#messages").scrollTop=$("#messages").scrollHeight;
-  try{
-    const r=await api("POST","/api/chat",{message,target,conversationId:state.conversation?.id,personaId:$("#persona").value||null,useTools:$("#useTools").checked});
-    await loadConversations();
-    state.conversation=(await api("GET",`/api/conversations/${r.conversationId}`)).conversation;
-    await renderChat();
-    if(r.pendingApproval){
-      $("#approval").innerHTML=`<div class="notice">⏸️ <b>${esc(state.settings.aiName)}</b> wants to run <b>${esc(r.pendingApproval.toolId)}</b>
-      <pre>${esc(JSON.stringify(r.pendingApproval.args,null,2))}</pre>
-      <button class="btn" onclick="approve('${r.pendingApproval.id}',true)">✅ Approve & run</button>
-      <button class="btn danger" onclick="approve('${r.pendingApproval.id}',false)">✖ Reject</button></div>`;
+async function openChat(id){state.conversation=(await api("GET",`/api/conversations/${id}`)).conversation;state.page="chat";await renderChat();}
+// Read an SSE response (POST /api/chat/stream) event by event.
+async function readSse(response,handlers){
+  const reader=response.body.getReader();const decoder=new TextDecoder();let buffer="";
+  for(;;){
+    const {done,value}=await reader.read();if(done)break;
+    buffer+=decoder.decode(value,{stream:true});
+    let idx;
+    while((idx=buffer.indexOf("\n\n"))>=0){
+      const block=buffer.slice(0,idx);buffer=buffer.slice(idx+2);
+      let event="message",data="";
+      for(const line of block.split("\n")){
+        if(line.startsWith("event:"))event=line.slice(6).trim();
+        else if(line.startsWith("data:"))data+=line.slice(5).trim();
+      }
+      if(!data)continue;
+      let parsed;try{parsed=JSON.parse(data);}catch{continue;}
+      handlers[event]?.(parsed);
     }
-  }catch(e){notice(e.message,true);}
+  }
+}
+function stopChat(){state.streamAbort?.abort();}
+async function streamChatRequest(path,body,bubble){
+  const controller=new AbortController();state.streamAbort=controller;
+  const started=Date.now();let partial="",tokens=0,phase="waiting-first-token",toolId="";
+  const statsEl=bubble.querySelector(".live-stats"),bodyEl=bubble.querySelector(".live-body");
+  const tick=setInterval(()=>{
+    const secs=((Date.now()-started)/1000).toFixed(0);
+    const label=phase==="tool"?`🧰 Running tool ${toolId}…`
+      :phase==="waiting-approval"?"⏸ Waiting for your approval…"
+      :tokens?`✍️ Generating…`
+      :`💭 Waiting for first token… ${secs}s${Date.now()-started>15000?" (model may be loading into RAM)":""}`;
+    const tps=tokens&&Date.now()>started?` · ${(tokens/((Date.now()-started)/1000)).toFixed(1)} tok/s`:"";
+    if(statsEl)statsEl.textContent=`${label} · ⏱ ${secs}s${tokens?` · ${tokens} tokens${tps}`:""}`;
+  },250);
+  let done=null,error=null,lastRender=0;
+  try{
+    const response=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(body),signal:controller.signal});
+    if(!response.ok){
+      const data=await response.json().catch(()=>({}));
+      throw new Error(data.error?.message||`Request failed (${response.status})`);
+    }
+    await readSse(response,{
+      status(info){phase=info.phase||phase;toolId=info.toolId||toolId;
+        if(info.conversationId)state.streamConvId=info.conversationId;},
+      token(info){
+        partial+=info.delta||"";tokens=info.tokens||tokens+1;phase="generating";
+        const t=Date.now();
+        if(t-lastRender>80){lastRender=t;bodyEl.innerHTML=mdLite(partial);
+          const box=$("#messages");if(box)box.scrollTop=box.scrollHeight;}
+      },
+      done(info){done=info;},
+      error(info){error=info;}
+    });
+  }finally{clearInterval(tick);state.streamAbort=null;}
+  if(error){const e=new Error(error.message);e.code=error.code;e.conversationId=error.conversationId;e.partial=error.partial||partial;throw e;}
+  if(!done)throw new Error("The connection ended before the reply finished. Check the Node is still running, then retry.");
+  return {...done,partial};
+}
+async function refreshConversation(id){
+  await loadConversations();
+  const target=id||state.streamConvId||state.conversation?.id||state.conversations[0]?.id;
+  if(target)state.conversation=(await api("GET",`/api/conversations/${target}`)).conversation;
+  await renderChat();
+}
+async function sendChat(retryText){
+  const input=$("#message");
+  const message=(retryText??input.value).trim();if(!message||state.streamAbort)return;
+  state.lastSent=message;state.streamConvId=state.conversation?.id||null;
+  const target=$("#target").value;localStorage.setItem("pai-target",target);
+  const personaId=$("#persona").value||null,useTools=$("#useTools").checked;
+  if(!retryText){input.value="";input.style.height="auto";}
+  $("#sendBtn").disabled=true;$("#stopBtn").style.display="";
+  const box=$("#messages");
+  box.insertAdjacentHTML("beforeend",`<div class="msg user">${mdLite(message)}</div>
+    <div class="msg assistant" id="live"><div class="live-body"><span class="thinking"><i></i><i></i><i></i></span></div>
+    <div class="live-stats">💭 Waiting for first token…</div></div>`);
+  box.scrollTop=box.scrollHeight;
+  try{
+    const r=await streamChatRequest("/api/chat/stream",
+      {message,target,conversationId:state.conversation?.id,personaId,useTools},$("#live"));
+    await refreshConversation(r.conversationId);
+    if(r.pendingApproval)showApproval(r.pendingApproval);
+    else if(r.stopped)toast("Stopped — partial answer saved.");
+  }catch(e){
+    if(e.name==="AbortError"){
+      toast("Stopped — saving partial answer…");
+      await new Promise(r=>setTimeout(r,700));
+      await refreshConversation().catch(()=>renderChat());
+      return;
+    }
+    const live=$("#live");
+    if(live)live.innerHTML=`${e.partial?mdLite(e.partial):""}<div class="notice error" style="margin:8px 0">⚠️ ${esc(e.message)}</div>
+      <button class="btn" onclick="retryChat()">↻ Retry</button>
+      <button class="btn ghost" onclick="go('models')">🤖 Model Manager</button>`;
+    const send=$("#sendBtn"),stop=$("#stopBtn");
+    if(send)send.disabled=false;if(stop)stop.style.display="none";
+    box.scrollTop=box.scrollHeight;
+  }
+}
+function retryChat(){sendChat(state.lastSent);}
+function showApproval(pending){
+  $("#approval").innerHTML=`<div class="notice">⏸️ <b>${esc(state.settings.aiName)}</b> wants to run <b>${esc(pending.toolId)}</b>
+  <pre>${esc(JSON.stringify(pending.args,null,2))}</pre>
+  <div class="row"><button class="btn" onclick="approve('${pending.id}',true)">✅ Approve & run</button>
+  <button class="btn danger" onclick="approve('${pending.id}',false)">✖ Reject</button></div></div>`;
+  $("#approval").scrollIntoView({behavior:"smooth",block:"nearest"});
 }
 async function approve(id,approved){
+  $("#approval").innerHTML="";
+  const box=$("#messages");
+  box.insertAdjacentHTML("beforeend",`<div class="msg assistant" id="live"><div class="live-body"><span class="thinking"><i></i><i></i><i></i></span></div><div class="live-stats">🧰 Working…</div></div>`);
+  box.scrollTop=box.scrollHeight;
+  $("#sendBtn").disabled=true;$("#stopBtn").style.display="";
   try{
-    const r=await api("POST","/api/chat/approve",{approvalId:id,approved});
-    if(r.conversationId)state.conversation=(await api("GET",`/api/conversations/${r.conversationId}`)).conversation;
-    await loadConversations();render();
-  }catch(e){notice(e.message,true);}
+    const r=await streamChatRequest("/api/chat/approve/stream",{approvalId:id,approved},$("#live"));
+    await refreshConversation(r.conversationId);
+  }catch(e){
+    if(e.name==="AbortError"){await new Promise(r=>setTimeout(r,500));await refreshConversation().catch(()=>renderChat());return;}
+    toast(e.message,true);await refreshConversation().catch(()=>renderChat());
+  }
 }
 // ---------- generic list pages ----------
 async function loadItems(path){state.items=(await api("GET",path)).items;return state.items;}
@@ -248,10 +566,14 @@ async function renderPrompts(){
   shell(`<div class="card"><h3>New prompt</h3><label>Title</label><input id="f-title"><label>Body</label><textarea id="f-body" rows="3"></textarea>
   <button class="btn" onclick="createItem('/api/prompts',{title:$('#f-title').value,body:$('#f-body').value})">Add prompt</button></div>
   ${itemCards(p=>`<div class="card"><b>📖 ${esc(p.title)}</b><p class="muted">${esc(p.body)}</p>
-  <button class="btn" onclick="usePrompt(\`${esc(p.body).replace(/`/g,"")}\`)">Use in Chat</button>
+  <button class="btn" onclick="usePromptById('${p.id}')">Use in Chat</button>
   <button class="btn danger" onclick="deleteItem('/api/prompts/${p.id}')">Delete</button></div>`)}`,"Prompt Library");
 }
-function usePrompt(body){state.page="chat";render().then(()=>{$("#message").value=body;$("#message").focus();});}
+async function usePromptById(id){
+  const item=state.items.find(x=>x.id===id);if(!item)return;
+  state.page="chat";await render();
+  const box=$("#message");if(box){box.value=item.body;box.focus();}
+}
 async function renderKnowledge(){
   await loadItems("/api/knowledge");
   shell(`<div class="card"><h3>Upload to library</h3>
@@ -279,7 +601,7 @@ async function searchKnowledge(){
 }
 async function previewKnowledge(id){
   const r=await api("GET",`/api/knowledge/${id}/preview`);
-  notice(`${r.filename}\n\n${r.preview.slice(0,1500)}`);
+  showModal(r.filename,`<pre>${esc(r.preview.slice(0,6000))}</pre>`);
 }
 async function renderImages(){
   await loadItems("/api/images");
@@ -330,7 +652,7 @@ async function renderReminders(){
 }
 async function createItem(path,body){try{await api("POST",path,body);notice("Saved.");render();}catch(e){notice(e.message,true);}}
 async function patchItem(path,body){try{await api("PATCH",path,body);render();}catch(e){notice(e.message,true);}}
-async function deleteItem(path){if(!confirm("Delete this item?"))return;try{await api("DELETE",path);notice("Deleted.");render();}catch(e){notice(e.message,true);}}
+async function deleteItem(path){if(!await confirmModal("Delete this item? This cannot be undone."))return;try{await api("DELETE",path);notice("Deleted.");render();}catch(e){notice(e.message,true);}}
 // ---------- Tools / Custom / Connectors ----------
 async function renderTools(){
   state.tools=(await api("GET","/api/tools")).tools;
@@ -348,9 +670,10 @@ async function saveToolSetting(id){
   notice("Tool setting saved.");render();}catch(e){notice(e.message,true);}
 }
 async function testTool(id){
-  const argsJson=prompt(`Arguments JSON for ${id}:`,"{}");if(argsJson===null)return;
+  const argsJson=await promptModal(`Test tool: ${id}`);if(argsJson===null)return;
   try{const r=await api("POST","/api/tools/run",{toolId:id,args:JSON.parse(argsJson||"{}")});
-  notice(JSON.stringify(r.result,null,2).slice(0,2500));}catch(e){notice(e.message,true);}
+  showModal(`Result: ${id}`,`<pre>${esc(JSON.stringify(r.result,null,2).slice(0,6000))}</pre>`);}
+  catch(e){toast(e.message,true);}
 }
 async function renderCustom(){
   await loadItems("/api/custom-tools");
@@ -380,9 +703,10 @@ async function createCustom(){
   notice("Custom tool created — it now appears in Tools and chat.");render();}catch(e){notice(e.message,true);}
 }
 async function testCustom(id){
-  const argsJson=prompt("Arguments JSON:","{}");if(argsJson===null)return;
+  const argsJson=await promptModal("Test custom tool");if(argsJson===null)return;
   try{const r=await api("POST",`/api/custom-tools/${id}/test`,{args:JSON.parse(argsJson||"{}")});
-  notice(JSON.stringify(r.result,null,2).slice(0,2500));}catch(e){notice(e.message,true);}
+  showModal("Custom tool result",`<pre>${esc(JSON.stringify(r.result,null,2).slice(0,6000))}</pre>`);}
+  catch(e){toast(e.message,true);}
 }
 async function exportCustom(){
   const r=await api("GET","/api/custom-tools/export");
@@ -466,9 +790,17 @@ async function gitInfo(mode){
 // ---------- Models / Users / Usage / Audit / Settings ----------
 async function renderModels(){
   await loadModels();const m=state.models;
-  shell(`<div class="card"><h3>🖥️ Local models (Ollama) ${m.ollamaOnline?'<span class="badge ok">online</span>':'<span class="badge bad">offline</span>'}</h3>
-  ${m.local.map(x=>`<div class="row"><span>🤖 <b>${esc(x.name)}</b> <span class="muted">${x.sizeBytes?Math.round(x.sizeBytes/1e9*10)/10+" GB":""}</span></span>
-  <button class="btn danger" onclick="deleteModel('${esc(x.name)}')">Delete</button></div>`).join("")||'<p class="muted">No local model installed yet — pull one below (install later, anytime).</p>'}
+  const loaded=m.loaded||[],cfg=m.chatConfig||{},warm=m.warmup||{};
+  shell(`<div class="card"><h3>🖥️ Local models (Ollama) ${m.ollamaOnline?'<span class="badge ok">online</span>':'<span class="badge bad">offline</span>'}
+  ${warm.status?`<span class="badge ${warm.status==="ready"?"ok":"warn"}">warm-up: ${esc(warm.status)}${warm.model?" · "+esc(warm.model):""}</span>`:""}</h3>
+  <p class="help">Loaded = in RAM now, answers start fast. First chat after a restart cold-loads the model
+  (warm-up does this in the background). Thinking is OFF for qwen3, context ${cfg.numCtx??"—"} tokens,
+  max reply ${cfg.numPredict??"—"} tokens, keep in RAM ${esc(cfg.keepAlive??"—")}, stuck-stop after ${cfg.stallMs?Math.round(cfg.stallMs/1000):120}s with no token.
+  Recommended on 4 cores / 8 GB: <b>qwen3:4b</b> chat + <b>nomic-embed-text</b> embeddings.</p>
+  ${m.local.map((x,i)=>`<div class="kv"><span>${isEmbedModel(x.name)?"🧲":"🤖"} <b>${esc(x.name)}</b> <span class="muted">${x.sizeBytes?Math.round(x.sizeBytes/1e9*10)/10+" GB":""}</span>
+  ${isEmbedModel(x.name)?'<span class="badge warn">embeddings only — cannot chat</span>':""}
+  ${loaded.some(l=>l.name===x.name)?'<span class="badge ok">loaded in RAM</span>':""}</span>
+  <button class="btn danger" onclick="deleteModelIdx(${i})">Delete</button></div>`).join("")||'<p class="muted">No local model installed yet — pull one below (install later, anytime).</p>'}
   <label>Pull model</label><div class="row"><input id="f-model" placeholder="qwen3:8b">
   <button class="btn" onclick="pullModel()">⬇ Pull</button></div>
   <div id="pull-status" class="small muted">${m.pull?.active?`Pulling ${esc(m.pull.model)}: ${esc(m.pull.status)} ${m.pull.percent??""}%`:""}</div>
@@ -490,7 +822,11 @@ async function pullModel(){
   try{await api("POST","/api/models/pull",{name:$("#f-model").value});notice("Pull started — progress refreshes here.");render();}
   catch(e){notice(e.message,true);}
 }
-async function deleteModel(name){if(!confirm(`Delete ${name}?`))return;try{await api("DELETE","/api/models",{name});render();}catch(e){notice(e.message,true);}}
+async function deleteModelIdx(i){
+  const name=state.models?.local?.[i]?.name;if(!name)return;
+  if(!await confirmModal(`Delete model ${name}? You can pull it again later.`))return;
+  try{await api("DELETE","/api/models",{name});toast("Model deleted.");render();}catch(e){toast(e.message,true);}
+}
 async function addProvider(){
   try{await api("POST","/api/providers",{name:$("#p-name").value,baseUrl:$("#p-url").value,model:$("#p-model").value,apiKey:$("#p-key").value});
   notice("Provider added.");render();}catch(e){notice(e.message,true);}
@@ -513,8 +849,8 @@ async function renderUsage(){
   const r=await api("GET","/api/usage");
   shell(`<div class="grid"><div class="card"><h2>${r.total}</h2><p class="muted">Total events</p></div>
   ${Object.entries(r.byKind).map(([k,v])=>`<div class="card"><h2>${v}</h2><p class="muted">${esc(k)}</p></div>`).join("")}</div>
-  <div class="card"><h3>By user</h3><table><tr><th>User</th><th>Events</th><th>Tokens</th></tr>
-  ${Object.entries(r.byUser).map(([u,v])=>`<tr><td>${esc(u)}</td><td>${v.events}</td><td>${v.tokens}</td></tr>`).join("")}</table></div>
+  <div class="card"><h3>By user</h3>
+  ${Object.entries(r.byUser).map(([u,v])=>`<div class="kv"><span>${esc(u)}</span><b>${v.events} events · ${v.tokens} tokens</b></div>`).join("")||'<p class="muted">No usage yet.</p>'}</div>
   <div class="card"><h3>Recent</h3>${r.recent.map(x=>`<div class="small">${esc(x.at)} · ${esc(x.kind)} · ${esc(x.detail)}</div>`).join("")}</div>`,"Usage");
 }
 async function renderAudit(){
@@ -523,17 +859,37 @@ async function renderAudit(){
   <div class="card">${r.audit.map(a=>`<div class="small" style="padding:6px 0;border-bottom:1px solid var(--border)">${esc(a.at)} · <b>${esc(a.actor)}</b> · ${esc(a.action)} · <span class="muted">${esc(a.detail)}</span></div>`).join("")||"No audit entries."}</div>`,"Audit Log");
 }
 async function renderSettings(){
+  await loadModels();
   const secrets=await api("GET","/api/secrets").catch(()=>({secrets:[]}));
   const bridge=(await api("GET","/api/bridge/status").catch(()=>({bridge:null}))).bridge;
-  shell(`<div class="card"><h3>🏷️ AI nickname</h3><div class="row"><input id="s-name" value="${esc(state.settings.aiName)}">
+  const cfg=state.models?.chatConfig||{},warm=state.models?.warmup||{};
+  shell(`<div class="card"><h3>⚡ Local chat speed</h3>
+  <div class="kv"><span>Model warm-up on start</span><b>${esc(warm.status||"—")}${warm.model?" · "+esc(warm.model):""}</b></div>
+  <div class="kv"><span>Thinking (qwen3)</span><b>OFF (always — thinking made replies take minutes)</b></div>
+  <div class="kv"><span>Context / max reply</span><b>${cfg.numCtx??"—"} / ${cfg.numPredict??"—"} tokens</b></div>
+  <div class="kv"><span>Keep model in RAM</span><b>${esc(cfg.keepAlive??"—")} after last chat</b></div>
+  <div class="kv"><span>Stuck protection</span><b>abort after ${cfg.stallMs?Math.round(cfg.stallMs/1000):120}s with no token, with a clear error</b></div>
+  <p class="help" style="margin-top:10px">Change these in <code>.env</code> next to docker-compose.yml
+  (<code>OLLAMA_NUM_CTX</code>, <code>OLLAMA_NUM_PREDICT</code>, <code>OLLAMA_KEEP_ALIVE</code>,
+  <code>OLLAMA_STALL_TIMEOUT_MS</code>, <code>OLLAMA_WARMUP</code>, <code>OLLAMA_WARMUP_MODEL</code>),
+  then restart the stack. Smaller context/reply and a smaller model (qwen3:4b on 8 GB) are the
+  biggest speed wins on CPU. Replies stream live in Chat with elapsed time + tok/s.</p></div>
+  <div class="card"><h3>🏷️ AI nickname</h3>
+  <p class="help">The name your AI uses for itself in Chat and Telegram delivery.</p>
+  <div class="row"><input id="s-name" value="${esc(state.settings.aiName)}">
   <button class="btn" onclick="saveSettings({aiName:$('#s-name').value})">Save</button></div>
   <h3>🎨 Theme</h3><div class="row">${THEMES.map(([id,name])=>`<button class="btn ghost" onclick="setTheme('${id}')">${name}</button>`).join("")}</div>
   <h3>Integrations</h3>
-  <label>Telegram chat ID (task/reminder delivery; bot token in .env)</label><input id="s-tg" value="${esc(state.settings.telegramChatId||"")}">
+  <label>Telegram chat ID</label><input id="s-tg" value="${esc(state.settings.telegramChatId||"")}">
+  <p class="help">Where scheduled-task and reminder results are delivered. The bot token itself stays in .env (TELEGRAM_BOT_TOKEN), never here.</p>
   <label>ComfyUI URL (local image generation)</label><input id="s-comfy" value="${esc(state.settings.comfyUrl||"")}" placeholder="http://host.docker.internal:8188">
+  <p class="help">Only needed for local image generation with your own ComfyUI. Leave blank to use a cloud provider instead.</p>
   <label>Embedding model (Ollama, optional)</label><input id="s-embed" value="${esc(state.settings.embedModel||"")}" placeholder="nomic-embed-text">
+  <p class="help">Improves Knowledge/Library search. It is not a chat model and is never picked for chat. Pull it in Model Manager first.</p>
   <label>TTS endpoint URL (optional)</label><input id="s-tts" value="${esc(state.settings.ttsUrl||"")}">
+  <p class="help">Your own text-to-speech server (e.g. Piper/Kokoro). Blank = voice replies off.</p>
   <label>STT endpoint URL (optional)</label><input id="s-stt" value="${esc(state.settings.sttUrl||"")}">
+  <p class="help">Your own speech-to-text server (e.g. Whisper). Blank = voice input off.</p>
   <button class="btn" onclick="saveSettings({telegramChatId:$('#s-tg').value,comfyUrl:$('#s-comfy').value,embedModel:$('#s-embed').value,ttsUrl:$('#s-tts').value,sttUrl:$('#s-stt').value})">Save integrations</button></div>
   <div class="card"><h3>🔐 Named secrets (custom tools / connectors)</h3>
   <p class="muted small">Use as {{secret:name}} in webhook headers/URLs. Values encrypted, never shown.</p>
@@ -590,9 +946,9 @@ async function restoreBackup(){
   const file=$("#restore-file").files[0];if(!file)return notice("Choose a backup file.",true);
   try{const backup=JSON.parse(await file.text());
   const r=await api("POST","/api/restore",{backup});
-  notice("Restore report:\n"+JSON.stringify(r.report,null,2));render();}catch(e){notice(e.message,true);}
+  showModal("Restore report",`<pre>${esc(JSON.stringify(r.report,null,2))}</pre>`);render();}catch(e){toast(e.message,true);}
 }
-const PAGES={chat:renderChat,personas:renderPersonas,memory:renderMemory,knowledge:renderKnowledge,images:renderImages,tasks:renderTasks,reminders:renderReminders,prompts:renderPrompts,tools:renderTools,custom:renderCustom,connectors:renderConnectors,sandbox:renderSandbox,models:renderModels,users:renderUsers,usage:renderUsage,audit:renderAudit,settings:renderSettings};
+const PAGES={dashboard:renderDashboard,chat:renderChat,personas:renderPersonas,memory:renderMemory,knowledge:renderKnowledge,images:renderImages,tasks:renderTasks,reminders:renderReminders,prompts:renderPrompts,tools:renderTools,custom:renderCustom,connectors:renderConnectors,sandbox:renderSandbox,models:renderModels,users:renderUsers,usage:renderUsage,audit:renderAudit,settings:renderSettings};
 async function render(){
   try{await (PAGES[state.page]||renderChat)();}
   catch(e){shell(`<div class="notice error">${esc(e.message)}</div>`,"Error");}

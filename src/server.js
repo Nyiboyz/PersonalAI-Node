@@ -1,6 +1,9 @@
 "use strict";
 /**
- * PersonalAI Node v3.6.1 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
+ * PersonalAI Node v3.7.0 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
+ * v3.7.0: streaming local/cloud chat (SSE to UI, NDJSON/SSE from model), think:false for qwen3,
+ * history/context trimming, keep_alive + background warm-up, stall watchdog (no token 120s -> abort),
+ * cancel, sane retry, empty/garbage guard, elapsed + tok/s stats, bridge progress heartbeat with tokens.
  * + tools/connectors declaration, per-job allowedTools/toolPolicies with Worker approvals, tool_test jobs.
  * More than a chatbot: chat + personas/memory/knowledge/images/tasks/
  * reminders/prompts, unified tools framework with approvals, custom
@@ -16,13 +19,96 @@ const crypto = require("node:crypto");
 const { execFile, spawn } = require("node:child_process");
 const vm = require("node:vm");
 
-const VERSION = "3.6.1";
+const VERSION = "3.7.0";
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");
 const OLLAMA_URL = (process.env.OLLAMA_URL || "http://ollama:11434").replace(/\/$/, "");
-const OLLAMA_TIMEOUT_MS = Math.max(30000, Number(process.env.OLLAMA_TIMEOUT_MS || 600000));
-const OLLAMA_NUM_PREDICT = Math.max(64, Number(process.env.OLLAMA_NUM_PREDICT || 1024));
-const OLLAMA_NUM_CTX = Math.max(1024, Number(process.env.OLLAMA_NUM_CTX || 4096));
+// --- chat generation settings (v3.7.0, all clamped to sane ranges) ---
+// Root causes of "stuck/slow local chat" fixed here: unbounded
+// num_predict/num_ctx from env, no keep_alive (model unloaded between
+// chats -> cold load every time), no stall detection, and a retry that
+// re-ran a full 600s timeout. Defaults suit 4 cores / 8 GB + qwen3:4b.
+const clampInt = (value, fallback, min, max) => {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
+};
+const OLLAMA_TIMEOUT_MS = clampInt(process.env.OLLAMA_TIMEOUT_MS, 300000, 30000, 900000);
+const OLLAMA_STALL_MS = clampInt(process.env.OLLAMA_STALL_TIMEOUT_MS, 120000, 10000, 600000);
+const OLLAMA_NUM_PREDICT = clampInt(process.env.OLLAMA_NUM_PREDICT, 1024, 64, 4096);
+const OLLAMA_NUM_CTX = clampInt(process.env.OLLAMA_NUM_CTX, 4096, 1024, 32768);
+const CHAT_HISTORY_MAX_MESSAGES = clampInt(process.env.CHAT_HISTORY_MAX_MESSAGES, 24, 4, 100);
+const OLLAMA_KEEP_ALIVE = /^-?\d+(ms|s|m|h)?$/.test(String(process.env.OLLAMA_KEEP_ALIVE || "").trim())
+  ? String(process.env.OLLAMA_KEEP_ALIVE).trim() : "30m";
+const OLLAMA_WARMUP = !["0", "false", "off", "no"].includes(String(process.env.OLLAMA_WARMUP || "").trim().toLowerCase());
+// think:false is the default everywhere, and qwen3 ALWAYS gets
+// think:false: its hidden thinking made simple replies take minutes on
+// CPU (the original stuck-chat report). OLLAMA_THINK=true only enables
+// thinking for non-qwen3 thinking models.
 const OLLAMA_THINK = process.env.OLLAMA_THINK === "true";
+function thinkForModel(model) {
+  if (/qwen3/i.test(String(model || ""))) return false;
+  return OLLAMA_THINK;
+}
+function chatConfig() {
+  return {
+    think: OLLAMA_THINK, qwen3Think: false, numCtx: OLLAMA_NUM_CTX,
+    numPredict: OLLAMA_NUM_PREDICT, keepAlive: OLLAMA_KEEP_ALIVE,
+    timeoutMs: OLLAMA_TIMEOUT_MS, stallMs: OLLAMA_STALL_MS,
+    historyMaxMessages: CHAT_HISTORY_MAX_MESSAGES, warmup: OLLAMA_WARMUP
+  };
+}
+// Strip hidden-thinking blocks / special tokens some models emit inline
+// even with think:false, so they never reach the user or the history.
+function stripThinkContent(text) {
+  return String(text ?? "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, "")
+    .replace(/<think>[\s\S]*$/i, "")
+    .replace(/<thinking>[\s\S]*$/i, "")
+    .replace(/<\|[^|<>]*\|>/g, "")
+    .replace(/^\s*\/(?:no_)?think\b[^\n]*\n?/i, "");
+}
+const isGarbageReply = (text) => !stripThinkContent(text).trim()
+  || /^[\s.…·_\-=*#]+$/.test(stripThinkContent(text).trim());
+/**
+ * Trim history to fit the context window BEFORE sending. Before v3.7.0
+ * the whole conversation (plus every tool result, 12k chars each) was
+ * resent every step: prompt evaluation on CPU grew until replies took
+ * minutes and Ollama silently truncated the middle. Keeps the system
+ * prompt + the newest messages within a character budget derived from
+ * num_ctx - num_predict - tool definitions (~3 chars/token, safe for
+ * Myanmar text). The final message is always kept (truncated if huge).
+ */
+function trimMessages(messages, { numCtx = OLLAMA_NUM_CTX, numPredict = OLLAMA_NUM_PREDICT, tools = [], maxMessages = CHAT_HISTORY_MAX_MESSAGES } = {}) {
+  const list = Array.isArray(messages) ? messages : [];
+  const toolsChars = tools?.length ? JSON.stringify(tools).length : 0;
+  const budgetChars = Math.max(4000, (numCtx - numPredict - 256) * 3 - toolsChars);
+  const cap = (m, limit) => {
+    const content = typeof m.content === "string" && m.content.length > limit
+      ? m.content.slice(0, limit) + "\n…[truncated to fit model context]" : m.content;
+    return { ...m, content };
+  };
+  const system = list[0]?.role === "system" ? cap(list[0], 6000) : null;
+  const rest = system ? list.slice(1) : [...list];
+  let remaining = budgetChars - (system ? String(system.content).length : 0);
+  const kept = [];
+  for (let i = rest.length - 1; i >= 0 && kept.length < maxMessages - (system ? 1 : 0); i--) {
+    const isFinal = i === rest.length - 1;
+    const msg = cap(rest[i], isFinal ? Math.max(2000, remaining) : 8000);
+    const size = String(msg.content ?? "").length + JSON.stringify(msg.tool_calls || "").length;
+    if (!isFinal && size > remaining) break;
+    kept.unshift(msg);
+    remaining -= size;
+    if (remaining <= 0) break;
+  }
+  // Never start mid tool-exchange: an orphan tool result confuses models.
+  while (kept.length > 1 && kept[0].role === "tool") kept.shift();
+  const out = system ? [system, ...kept] : kept;
+  return {
+    messages: out,
+    trimmedCount: Math.max(0, list.length - out.length),
+    approxPromptTokens: Math.round((out.reduce((n, m) => n + String(m.content ?? "").length, 0) + toolsChars) / 3)
+  };
+}
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "0.0.0.0";
 
@@ -914,57 +1000,365 @@ const RAM_GUIDANCE = [
   { ram: "32 GB or 12 GB+ GPU", models: "qwen3:32b / qwen2.5-coder:32b (Q4) — strong coding + tools" },
   { ram: "GPU 16–24 GB", models: "Above + vision (qwen2.5vl) + ComfyUI image generation" }
 ];
+async function ollamaLoaded() {
+  try {
+    const r = await fetch(`${OLLAMA_URL}/api/ps`, { signal: AbortSignal.timeout(5000) });
+    if (!r.ok) return [];
+    const data = await r.json();
+    return (data.models || []).map((m) => ({
+      name: m.name, sizeBytes: m.size || null, sizeVramBytes: m.size_vram || null,
+      expiresAt: m.expires_at || null
+    }));
+  } catch { return []; }
+}
+// Background model warm-up (v3.7.0): load the default chat model into
+// RAM at startup with the SAME num_ctx/keep_alive chat uses (a different
+// num_ctx would force a reload), so the first message is not a cold
+// load. Never blocks startup; retries while Ollama itself is starting.
+let warmupState = { status: "idle", model: null, at: null, elapsedMs: null, error: null };
+async function warmUpModel({ fetchImpl = fetch, attempts = 12, delayMs = 10000, model = null } = {}) {
+  if (!OLLAMA_WARMUP) { warmupState = { status: "disabled", model: null, at: now(), elapsedMs: null, error: null }; return warmupState; }
+  const started = Date.now();
+  warmupState = { status: "warming", model: null, at: now(), elapsedMs: null, error: null };
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      const tags = await fetchImpl(`${OLLAMA_URL}/api/tags`, { signal: AbortSignal.timeout(8000) });
+      if (!tags.ok) throw new Error(`Ollama tags failed (${tags.status})`);
+      const names = ((await tags.json()).models || []).map((m) => m.name);
+      const chosen = model || String(process.env.OLLAMA_WARMUP_MODEL || "").trim() || bestLocalModel(names, "chat");
+      if (!chosen) {
+        warmupState = { status: "skipped-no-model", model: null, at: now(), elapsedMs: Date.now() - started, error: null };
+        return warmupState;
+      }
+      warmupState.model = chosen;
+      const r = await fetchImpl(`${OLLAMA_URL}/api/chat`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: chosen, messages: [], stream: false, think: false,
+          keep_alive: OLLAMA_KEEP_ALIVE, options: { num_ctx: OLLAMA_NUM_CTX }
+        }),
+        signal: AbortSignal.timeout(300000)
+      });
+      if (!r.ok) throw new Error(`Ollama warm-up failed (${r.status})`);
+      await r.text().catch(() => "");
+      warmupState = { status: "ready", model: chosen, at: now(), elapsedMs: Date.now() - started, error: null };
+      console.log(`[personalai] model warm-up ready: ${chosen} in ${Math.round(warmupState.elapsedMs / 1000)}s (keep_alive ${OLLAMA_KEEP_ALIVE})`);
+      return warmupState;
+    } catch (e) {
+      warmupState = { status: "waiting", model: warmupState.model, at: now(), elapsedMs: Date.now() - started, error: e.message };
+      if (attempt < attempts - 1) await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+  warmupState.status = "failed";
+  console.warn(`[personalai] model warm-up failed (${warmupState.error}); first chat may cold-load the model.`);
+  return warmupState;
+}
 async function resolveTarget(target) {
   const state = await ollamaModels();
-  const hasModel = state.models.length > 0 || db.providers.length > 0;
+  // Embedding models (nomic-embed-text…) can never chat. Before v3.7.0
+  // "auto" picked models[0], which could be the embedding model.
+  const chatModels = state.models.map((m) => m.name).filter((name) => !isEmbeddingModel(name));
+  const hasModel = chatModels.length > 0 || db.providers.length > 0;
+  if (target?.startsWith("local:") && isEmbeddingModel(target.slice(6))) {
+    const e = new Error(`"${target.slice(6)}" is an embedding model for knowledge search — it cannot chat. Pick a chat model (e.g. qwen3:4b) in the model menu.`);
+    e.code = "EMBEDDING_MODEL"; throw e;
+  }
   if (!hasModel) {
-    const e = new Error("No AI model installed yet. Open Model Manager to pull a local model (e.g. qwen3:8b) or add a cloud API key, then try again.");
+    const e = new Error(state.models.length
+      ? "Only an embedding model is installed — it cannot chat. Open Model Manager to pull a chat model (e.g. qwen3:4b) or add a cloud API key."
+      : "No AI model installed yet. Open Model Manager to pull a local model (e.g. qwen3:8b) or add a cloud API key, then try again.");
     e.code = "NO_MODEL"; throw e;
   }
   let chosen = target;
   if (!chosen || chosen === "auto") {
-    if (db.settings.routing === "local-first" && state.models[0]) chosen = `local:${state.models[0].name}`;
-    else if (db.settings.routing === "cloud-first" && db.providers[0]) chosen = `cloud:${db.providers[0].id}`;
-    else if (state.models[0]) chosen = `local:${state.models[0].name}`;
+    const bestLocal = bestLocalModel(chatModels, "chat");
+    if (db.settings.routing === "cloud-first" && db.providers[0]) chosen = `cloud:${db.providers[0].id}`;
+    else if (bestLocal) chosen = `local:${bestLocal}`;
     else chosen = `cloud:${db.providers[0].id}`;
   }
   return chosen;
 }
-async function callModel(target, messages, tools) {
-  if (target.startsWith("local:")) {
-    const model = target.slice(6);
-    let response;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        response = await fetch(`${OLLAMA_URL}/api/chat`, {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ model, messages, stream: false, think: OLLAMA_THINK, options: { num_predict: OLLAMA_NUM_PREDICT, num_ctx: OLLAMA_NUM_CTX }, ...(tools?.length ? { tools: tools.map(({ _realId, ...t }) => t) } : {}) }),
-          signal: AbortSignal.timeout(OLLAMA_TIMEOUT_MS)
-        });
-        break;
-      } catch (e) {
-        if (attempt === 1) throw new Error(`Local model ${model} did not answer within ${Math.round(OLLAMA_TIMEOUT_MS/1000)}s or Ollama unreachable (${e.message}). Check: docker ps, ollama list, free -h. Raise OLLAMA_TIMEOUT_MS or use a smaller model.`);
+/**
+ * One model call, streamed (v3.7.0). Local: Ollama NDJSON with
+ * stream:true, think:false for qwen3, keep_alive, clamped
+ * num_ctx/num_predict, trimmed history. Cloud: OpenAI-compatible SSE
+ * (plain-JSON replies from non-streaming providers still parse).
+ * opts: onToken(delta, info), onProgress(info), signal (cancel),
+ * stallMs/timeoutMs overrides, fetchImpl/retryDelayMs (tests).
+ * Watchdogs: no token/activity for stallMs (default 120s) -> abort
+ * with a clear MODEL_STALLED error instead of hanging forever;
+ * overall timeoutMs cap. Retry ONCE only when nothing was received
+ * yet (connection error / 502-504 / empty reply) — never after tokens
+ * and never after a stall/timeout (the old code re-ran a full 600s
+ * timeout, so a stuck chat could hang ~20 minutes).
+ * Returns {content, toolCalls, tokens, evalTokens, promptTokens,
+ * elapsedMs, firstTokenMs, tokensPerSec, model, trimmedCount}.
+ */
+async function callModel(target, messages, tools, opts = {}) {
+  const fetchImpl = opts.fetchImpl || fetch;
+  const stallMs = clampInt(opts.stallMs, OLLAMA_STALL_MS, 250, 600000);
+  const timeoutMs = clampInt(opts.timeoutMs, OLLAMA_TIMEOUT_MS, 1000, 900000);
+  const toolDefs = tools?.length ? tools.map(({ _realId, ...t }) => t) : [];
+  const trimmed = trimMessages(messages, { tools: toolDefs });
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const sendMessages = attempt === 1 && lastError?.code === "EMPTY_REPLY"
+      ? [...trimmed.messages, { role: "user", content: "Please answer the previous message directly now." }]
+      : trimmed.messages;
+    try {
+      const result = target.startsWith("local:")
+        ? await callOllamaStream(target.slice(6), sendMessages, toolDefs, { ...opts, fetchImpl, stallMs, timeoutMs })
+        : target.startsWith("cloud:")
+          ? await callCloudStream(target.slice(6), sendMessages, toolDefs, { ...opts, fetchImpl, stallMs, timeoutMs })
+          : (() => { throw new Error("Target must be local:<model>, cloud:<providerId> or auto."); })();
+      result.trimmedCount = trimmed.trimmedCount;
+      result.approxPromptTokens = trimmed.approxPromptTokens;
+      if (!result.toolCalls?.length && isGarbageReply(result.content)) {
+        const e = new Error("The model returned an empty reply.");
+        e.code = "EMPTY_REPLY"; e.sawToken = result.sawToken; throw e;
       }
+      result.content = stripThinkContent(result.content).trim();
+      return result;
+    } catch (e) {
+      lastError = e;
+      const retryable = attempt === 0 && !e.sawToken
+        && ["EMPTY_REPLY", "MODEL_HTTP_RETRYABLE", "MODEL_UNREACHABLE"].includes(e.code);
+      if (!retryable) {
+        if (e.code === "EMPTY_REPLY")
+          e.message = "The model returned an empty reply twice. Try again, shorten the message, or pick a bigger model in the model menu.";
+        throw e;
+      }
+      await new Promise((r) => setTimeout(r, opts.retryDelayMs ?? 800));
     }
-    if (!response.ok) throw new Error(`Local model error (${response.status}). Is the model installed and tool-capable?`);
-    const data = await response.json();
-    return { content: data.message?.content || "", toolCalls: data.message?.tool_calls || [], tokens: (data.prompt_eval_count || 0) + (data.eval_count || 0) };
   }
-  if (target.startsWith("cloud:")) {
-    const provider = db.providers.find((p) => p.id === target.slice(6));
-    if (!provider) throw new Error("Cloud provider not found.");
-    const response = await fetch(`${provider.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${decryptSecret(provider.apiKeyEncrypted)}` },
-      body: JSON.stringify({ model: provider.model, messages, ...(tools?.length ? { tools: tools.map(({ _realId, ...t }) => t) } : {}) }),
-      signal: AbortSignal.timeout(180000)
-    });
-    if (!response.ok) throw new Error(`Cloud provider error (${response.status}). Check API key/model.`);
-    const data = await response.json();
-    const message = data.choices?.[0]?.message || {};
-    return { content: message.content || "", toolCalls: message.tool_calls || [], tokens: data.usage?.total_tokens || 0 };
+  throw lastError;
+}
+function modelCallWatchdog({ stallMs, timeoutMs, signal, label }) {
+  const controller = new AbortController();
+  let failure = null;
+  let stallTimer = null;
+  const abortWith = (code, message) => {
+    if (failure) return;
+    failure = new Error(message); failure.code = code;
+    controller.abort(failure);
+  };
+  const armStall = () => {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => abortWith("MODEL_STALLED",
+      `${label} produced no token for ${Math.round(stallMs / 1000)}s and was stopped. The model may still be loading, be too big for this machine's RAM, or Ollama may be stuck. Try again (it may be warm now), pick a smaller model (e.g. qwen3:4b), or check: docker ps, ollama ps, free -h.`), stallMs);
+    stallTimer.unref?.();
+  };
+  const overallTimer = setTimeout(() => abortWith("MODEL_TIMEOUT",
+    `${label} did not finish within ${Math.round(timeoutMs / 1000)}s and was stopped. Try a shorter message or a smaller/faster model, or raise OLLAMA_TIMEOUT_MS in .env.`), timeoutMs);
+  overallTimer.unref?.();
+  const onExternalAbort = () => abortWith("CHAT_CANCELLED", "Stopped by user.");
+  if (signal) {
+    if (signal.aborted) onExternalAbort();
+    else signal.addEventListener("abort", onExternalAbort, { once: true });
   }
-  throw new Error("Target must be local:<model>, cloud:<providerId> or auto.");
+  armStall();
+  return {
+    signal: controller.signal,
+    activity: armStall,
+    failure: () => failure,
+    done: () => { clearTimeout(stallTimer); clearTimeout(overallTimer); signal?.removeEventListener?.("abort", onExternalAbort); }
+  };
+}
+function streamStats(started, firstTokenAt, evalTokens, chunkTokens) {
+  const elapsedMs = Date.now() - started;
+  const tokens = evalTokens || chunkTokens;
+  const genMs = firstTokenAt ? Math.max(1, Date.now() - firstTokenAt) : elapsedMs;
+  return {
+    elapsedMs, firstTokenMs: firstTokenAt ? firstTokenAt - started : null,
+    tokensPerSec: tokens ? Math.round((tokens / (genMs / 1000)) * 10) / 10 : null
+  };
+}
+async function readStreamLines(response, onLine, watchdog) {
+  if (!response.body?.getReader) {
+    const text = await response.text();
+    watchdog.activity();
+    for (const line of text.split("\n")) if (line.trim()) onLine(line);
+    return;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    watchdog.activity();
+    buffer += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (line) onLine(line);
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) onLine(buffer.trim());
+}
+async function callOllamaStream(model, messages, toolDefs, opts) {
+  const started = Date.now();
+  let firstTokenAt = null, chunkTokens = 0, rawContent = "", emitted = "";
+  const toolCalls = [];
+  let promptTokens = 0, evalTokens = 0;
+  const watchdog = modelCallWatchdog({ ...opts, label: `Local model ${model}` });
+  const emit = (delta) => {
+    if (!delta) return;
+    rawContent += delta;
+    chunkTokens += 1;
+    if (!firstTokenAt) firstTokenAt = Date.now();
+    // Emit only the think-stripped prefix; hold back a trailing
+    // partial "<tag" so a split <think> never flashes in the UI.
+    const cleaned = stripThinkContent(rawContent).replace(/<[^>]*$/, "");
+    if (cleaned.length > emitted.length && cleaned.startsWith(emitted)) {
+      const out = cleaned.slice(emitted.length);
+      emitted = cleaned;
+      const info = { tokens: chunkTokens, elapsedMs: Date.now() - started, model, phase: "generating" };
+      opts.onToken?.(out, info);
+      opts.onProgress?.(info);
+    }
+  };
+  try {
+    let response;
+    try {
+      response = await opts.fetchImpl(`${OLLAMA_URL}/api/chat`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model, messages, stream: true, think: thinkForModel(model),
+          keep_alive: OLLAMA_KEEP_ALIVE,
+          options: { num_predict: OLLAMA_NUM_PREDICT, num_ctx: OLLAMA_NUM_CTX },
+          ...(toolDefs.length ? { tools: toolDefs } : {})
+        }),
+        signal: watchdog.signal
+      });
+    } catch (e) {
+      throw watchdog.failure() || Object.assign(
+        new Error(`Ollama unreachable (${e.cause?.message || e.message}). Check the ollama container: docker ps, docker logs personalai-ollama.`),
+        { code: "MODEL_UNREACHABLE", sawToken: false });
+    }
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => "")).slice(0, 300);
+      const e = new Error(`Local model error (${response.status})${detail ? `: ${detail}` : ""}. Is ${model} installed (Model Manager) and tool-capable?`);
+      e.code = [502, 503, 504].includes(response.status) ? "MODEL_HTTP_RETRYABLE" : "MODEL_HTTP";
+      e.sawToken = false;
+      throw e;
+    }
+    await readStreamLines(response, (line) => {
+      let event;
+      try { event = JSON.parse(line); } catch { return; }
+      if (event.error) throw Object.assign(new Error(`Local model error: ${event.error}`), { code: "MODEL_HTTP", sawToken: chunkTokens > 0 });
+      emit(event.message?.content || "");
+      if (event.message?.tool_calls?.length) toolCalls.push(...event.message.tool_calls);
+      if (event.prompt_eval_count) promptTokens = event.prompt_eval_count;
+      if (event.eval_count) evalTokens = event.eval_count;
+    }, watchdog);
+  } catch (e) {
+    const failure = watchdog.failure();
+    if (failure) { failure.sawToken = chunkTokens > 0; failure.partial = stripThinkContent(rawContent).trim(); throw failure; }
+    if (e.sawToken === undefined) e.sawToken = chunkTokens > 0;
+    e.partial = stripThinkContent(rawContent).trim();
+    throw e;
+  } finally { watchdog.done(); }
+  return {
+    content: rawContent, toolCalls, model, sawToken: emitted.length > 0 || toolCalls.length > 0,
+    tokens: promptTokens + (evalTokens || chunkTokens),
+    promptTokens, evalTokens: evalTokens || chunkTokens,
+    ...streamStats(started, firstTokenAt, evalTokens, chunkTokens)
+  };
+}
+async function callCloudStream(providerId, messages, toolDefs, opts) {
+  const provider = db.providers.find((p) => p.id === providerId);
+  if (!provider) throw new Error("Cloud provider not found.");
+  const started = Date.now();
+  let firstTokenAt = null, chunkTokens = 0, rawContent = "", emitted = "", usageTokens = 0;
+  const toolCallParts = new Map();
+  const watchdog = modelCallWatchdog({ ...opts, label: `Cloud model ${provider.model}` });
+  const emit = (delta) => {
+    if (!delta) return;
+    rawContent += delta;
+    chunkTokens += 1;
+    if (!firstTokenAt) firstTokenAt = Date.now();
+    const cleaned = stripThinkContent(rawContent).replace(/<[^>]*$/, "");
+    if (cleaned.length > emitted.length && cleaned.startsWith(emitted)) {
+      const out = cleaned.slice(emitted.length);
+      emitted = cleaned;
+      const info = { tokens: chunkTokens, elapsedMs: Date.now() - started, model: provider.model, phase: "generating" };
+      opts.onToken?.(out, info);
+      opts.onProgress?.(info);
+    }
+  };
+  const addToolDelta = (calls) => {
+    for (const call of calls || []) {
+      const key = call.index ?? toolCallParts.size;
+      const part = toolCallParts.get(key) || { id: call.id || `call_${key}`, type: "function", function: { name: "", arguments: "" } };
+      if (call.id) part.id = call.id;
+      if (call.function?.name) part.function.name += call.function.name;
+      if (call.function?.arguments) part.function.arguments += call.function.arguments;
+      toolCallParts.set(key, part);
+    }
+  };
+  try {
+    let response;
+    try {
+      response = await opts.fetchImpl(`${provider.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${decryptSecret(provider.apiKeyEncrypted)}` },
+        body: JSON.stringify({
+          model: provider.model, messages, stream: true,
+          max_tokens: OLLAMA_NUM_PREDICT,
+          ...(toolDefs.length ? { tools: toolDefs } : {})
+        }),
+        signal: watchdog.signal
+      });
+    } catch (e) {
+      throw watchdog.failure() || Object.assign(
+        new Error(`Cloud provider unreachable (${e.cause?.message || e.message}). Check internet/VPN and the provider base URL.`),
+        { code: "MODEL_UNREACHABLE", sawToken: false });
+    }
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => "")).slice(0, 300);
+      const e = new Error(`Cloud provider error (${response.status})${detail ? `: ${detail}` : ""}. Check API key/model.`);
+      e.code = [502, 503, 504].includes(response.status) ? "MODEL_HTTP_RETRYABLE" : "MODEL_HTTP";
+      e.sawToken = false;
+      throw e;
+    }
+    const contentType = response.headers?.get?.("content-type") || "";
+    if (contentType.includes("application/json")) {
+      // Non-streaming provider (or mock): one JSON body.
+      const data = await response.json();
+      const message = data.choices?.[0]?.message || {};
+      emit(message.content || "");
+      addToolDelta((message.tool_calls || []).map((c, i) => ({ ...c, index: i })));
+      usageTokens = data.usage?.total_tokens || 0;
+    } else {
+      await readStreamLines(response, (line) => {
+        if (!line.startsWith("data:")) return;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === "[DONE]") return;
+        let event;
+        try { event = JSON.parse(payload); } catch { return; }
+        const delta = event.choices?.[0]?.delta || event.choices?.[0]?.message || {};
+        emit(delta.content || "");
+        addToolDelta(delta.tool_calls);
+        if (event.usage?.total_tokens) usageTokens = event.usage.total_tokens;
+      }, watchdog);
+    }
+  } catch (e) {
+    const failure = watchdog.failure();
+    if (failure) { failure.sawToken = chunkTokens > 0; failure.partial = stripThinkContent(rawContent).trim(); throw failure; }
+    if (e.sawToken === undefined) e.sawToken = chunkTokens > 0;
+    e.partial = stripThinkContent(rawContent).trim();
+    throw e;
+  } finally { watchdog.done(); }
+  return {
+    content: rawContent, toolCalls: [...toolCallParts.values()], model: provider.model,
+    sawToken: emitted.length > 0 || toolCallParts.size > 0,
+    tokens: usageTokens || chunkTokens, promptTokens: 0,
+    evalTokens: chunkTokens,
+    ...streamStats(started, firstTokenAt, 0, chunkTokens)
+  };
 }
 function systemPrompt(user, persona) {
   const memories = db.memories.filter((m) => m.userId === user.id).slice(-30).map((m) => `- ${m.text}`).join("\n");
@@ -993,7 +1387,8 @@ function systemPrompt(user, persona) {
  * "never" (local or payload) excluded — including a tool call the
  * model hallucinates that was never offered.
  */
-async function runChat(user, { message, target, conversationId, personaId, useTools = true, title, autoApproveTools = false, allowedTools, toolPolicies, jobId, requestApproval }) {
+async function runChat(user, { message, target, conversationId, personaId, useTools = true, title, autoApproveTools = false, allowedTools, toolPolicies, jobId, requestApproval, signal, onToken, onProgress, onStatus }) {
+  const chatStarted = Date.now();
   const restricted = allowedTools !== undefined && allowedTools !== null;
   const allowedSet = restricted ? new Set(Array.isArray(allowedTools) ? allowedTools.map(String) : []) : null;
   const chosen = await resolveTarget(target);
@@ -1011,14 +1406,36 @@ async function runChat(user, { message, target, conversationId, personaId, useTo
     ...conversation.messages.map((m) => ({ role: m.role, content: m.content }))
   ];
   const toolsUsed = [];
+  const stats = { model: deriveModelUsed(chosen), target: chosen, tokens: 0, evalTokens: 0, promptTokens: 0, firstTokenMs: null, steps: 0, trimmedCount: 0 };
+  const finishStats = () => ({
+    ...stats, elapsedMs: Date.now() - chatStarted,
+    tokensPerSec: stats.evalTokens && stats.firstTokenMs !== null
+      ? Math.round((stats.evalTokens / Math.max(1, Date.now() - chatStarted - stats.firstTokenMs) * 1000) * 10) / 10 : null
+  });
+  let partial = "";
+  try {
   for (let step = 0; step < 6; step++) {
-    const result = await callModel(chosen, messages, defs);
+    partial = "";
+    onStatus?.({ phase: step === 0 ? "waiting-first-token" : "thinking", step, conversationId: conversation.id, target: chosen, model: stats.model, elapsedMs: Date.now() - chatStarted });
+    const result = await callModel(chosen, messages, defs, {
+      signal,
+      onToken: (delta, info) => { partial += delta; onToken?.(delta, { ...info, step }); },
+      onProgress: (info) => onProgress?.({ ...info, step, phase: "generating" })
+    });
+    stats.steps += 1;
+    stats.tokens += result.tokens || 0;
+    stats.evalTokens += result.evalTokens || 0;
+    stats.promptTokens += result.promptTokens || 0;
+    stats.trimmedCount = Math.max(stats.trimmedCount, result.trimmedCount || 0);
+    if (stats.firstTokenMs === null && result.firstTokenMs !== null)
+      stats.firstTokenMs = (Date.now() - chatStarted) - result.elapsedMs + result.firstTokenMs;
     logUsage(user.id, "chat", chosen, result.tokens);
     if (!result.toolCalls?.length) {
-      conversation.messages.push({ role: "assistant", content: result.content, at: now(), toolsUsed });
+      const finalStats = finishStats();
+      conversation.messages.push({ role: "assistant", content: result.content, at: now(), toolsUsed, meta: finalStats });
       conversation.updatedAt = now(); conversation.target = chosen;
       audit(user.email, "chat.message", chosen); saveDb();
-      return { reply: result.content, conversation, toolsUsed, target: chosen };
+      return { reply: result.content, conversation, toolsUsed, target: chosen, stats: finalStats };
     }
     messages.push({ role: "assistant", content: result.content || "", tool_calls: result.toolCalls });
     for (const call of result.toolCalls) {
@@ -1061,9 +1478,12 @@ async function runChat(user, { message, target, conversationId, personaId, useTo
         db.approvals.push(approval);
         conversation.messages.push({ role: "assistant", content: `⏸️ Approval needed to run **${toolId}** with ${JSON.stringify(args).slice(0, 300)}`, at: now() });
         conversation.updatedAt = now(); saveDb();
-        return { reply: null, conversation, toolsUsed, target: chosen, pendingApproval: { id: approval.id, toolId, args } };
+        onStatus?.({ phase: "waiting-approval", toolId });
+        return { reply: null, conversation, toolsUsed, target: chosen, stats: finishStats(), pendingApproval: { id: approval.id, toolId, args } };
       }
       toolsUsed.push(toolId);
+      onStatus?.({ phase: "tool", toolId, elapsedMs: Date.now() - chatStarted });
+      onProgress?.({ phase: "tool", toolId, tokens: stats.evalTokens, elapsedMs: Date.now() - chatStarted, model: stats.model });
       let toolResult;
       try { toolResult = await executeTool(user, toolId, args); }
       catch (e) { toolResult = { error: e.message }; }
@@ -1071,11 +1491,29 @@ async function runChat(user, { message, target, conversationId, personaId, useTo
     }
   }
   const reply = "Tool loop limit reached. Please continue the conversation.";
-  conversation.messages.push({ role: "assistant", content: reply, at: now(), toolsUsed });
+  conversation.messages.push({ role: "assistant", content: reply, at: now(), toolsUsed, meta: finishStats() });
   saveDb();
-  return { reply, conversation, toolsUsed, target: chosen };
+  return { reply, conversation, toolsUsed, target: chosen, stats: finishStats() };
+  } catch (e) {
+    // Cancel/stall/timeout: keep any partial answer in history (marked
+    // incomplete) instead of silently losing it or saving a blank.
+    const kept = (e.partial || partial || "").trim();
+    if (kept && ["CHAT_CANCELLED", "MODEL_STALLED", "MODEL_TIMEOUT"].includes(e.code)) {
+      const note = e.code === "CHAT_CANCELLED" ? "⏹ Stopped by user." : `⚠️ Incomplete — ${e.message}`;
+      conversation.messages.push({ role: "assistant", content: `${kept}\n\n${note}`, at: now(), toolsUsed, meta: { ...finishStats(), incomplete: true } });
+      conversation.updatedAt = now(); conversation.target = chosen; saveDb();
+      e.conversationId = conversation.id;
+      if (e.code === "CHAT_CANCELLED")
+        return { reply: kept, conversation, toolsUsed, target: chosen, stats: finishStats(), stopped: true };
+    } else if (e.code === "CHAT_CANCELLED") {
+      conversation.updatedAt = now(); saveDb();
+      return { reply: "", conversation, toolsUsed, target: chosen, stats: finishStats(), stopped: true };
+    }
+    e.conversationId = conversation.id;
+    throw e;
+  }
 }
-async function approveToolCall(user, approvalId, approved) {
+async function approveToolCall(user, approvalId, approved, opts = {}) {
   const approval = db.approvals.find((a) => a.id === approvalId && a.userId === user.id && a.status === "pending");
   if (!approval) throw new Error("Approval not found or already decided.");
   approval.status = approved ? "approved" : "rejected";
@@ -1088,15 +1526,27 @@ async function approveToolCall(user, approvalId, approved) {
   } else toolResult = { error: "User rejected this tool call." };
   const messages = [...approval.messages, { role: "tool", content: JSON.stringify(toolResult).slice(0, 12000) }];
   const defs = toolDefinitionsForModel();
-  const result = await callModel(approval.target, messages, defs);
-  logUsage(user.id, "chat", approval.target, result.tokens);
-  const reply = result.content || JSON.stringify(toolResult).slice(0, 2000);
+  let result = null, reply;
+  try {
+    result = await callModel(approval.target, messages, defs, opts);
+    logUsage(user.id, "chat", approval.target, result.tokens);
+    reply = result.content;
+  } catch (e) {
+    if (e.code === "CHAT_CANCELLED") throw e;
+    // Tool already ran; never lose its result to a model hiccup.
+    reply = (e.partial ? e.partial + "\n\n" : "") + "Tool result:\n" + JSON.stringify(toolResult).slice(0, 2000);
+  }
+  const stats = result ? {
+    model: result.model, target: approval.target, tokens: result.tokens,
+    evalTokens: result.evalTokens, elapsedMs: result.elapsedMs,
+    firstTokenMs: result.firstTokenMs, tokensPerSec: result.tokensPerSec
+  } : null;
   if (conversation) {
-    conversation.messages.push({ role: "assistant", content: reply, at: now(), toolsUsed: [approval.toolId] });
+    conversation.messages.push({ role: "assistant", content: reply, at: now(), toolsUsed: [approval.toolId], meta: stats });
     conversation.updatedAt = now();
   }
   saveDb();
-  return { reply, conversationId: approval.conversationId, toolResult, screenshot: toolResult?.screenshot || null, image: toolResult?.image || null };
+  return { reply, conversationId: approval.conversationId, toolResult, stats, screenshot: toolResult?.screenshot || null, image: toolResult?.image || null };
 }
 
 // ---------- telegram delivery (optional) ----------
@@ -1528,7 +1978,7 @@ function bridgeWorkerFetch(cfg, pathname, options = {}) {
     signal: AbortSignal.timeout(options.timeoutMs || 30000)
   });
 }
-async function bridgeHeartbeat(cfg, status) {
+async function bridgeHeartbeat(cfg, status, progress = null) {
   try {
     // Declaration rides every heartbeat; the model list behind it is
     // refreshed from Ollama at most every declarationRefreshMs (60s).
@@ -1537,9 +1987,21 @@ async function bridgeHeartbeat(cfg, status) {
       method: "POST", timeoutMs: 10000,
       body: {
         status, version: VERSION, at: now(), lastJobAt: bridge.lastJobAt,
+        // v3.7.0 progress heartbeat: while a job runs, the Worker can
+        // show "generating · 123 tokens · 45s" instead of a silent
+        // spinner, and tell a live-but-slow job from a stuck one.
+        ...(progress ? { progress } : {}),
         ...publicDeclaration(declaration)
       }
     });
+    if (progress?.jobId) {
+      // v3.7.0: also report to Worker v2.16 progress endpoint so Chat
+      // shows tokens/phase and stuck detection works (best-effort).
+      bridgeWorkerFetch(cfg, "/api/node/progress", {
+        method: "POST", timeoutMs: 10000,
+        body: { jobId: progress.jobId, phase: progress.phase || "generating", tokens: progress.tokens || 0, partial: progress.partial || "", detail: progress.detail || "", elapsedMs: progress.elapsedMs || 0, model: progress.model || null }
+      }).catch(() => {});
+    }
     if (res.ok) { bridge.lastHeartbeatAt = now(); if (bridgeRuntime) bridgeRuntime.lastHeartbeatMs = Date.now(); }
     return res.ok;
   } catch { return false; } // heartbeat is best-effort; claim/result are the real signals
@@ -1707,6 +2169,7 @@ async function bridgeChat(user, message, payload, title, selection, jobContext =
   const result = await runChat(user, {
     message, target: selection?.target || bridgeTarget(payload),
     autoApproveTools: !restricted, title,
+    onProgress: jobContext.onProgress, onStatus: jobContext.onProgress,
     ...(restricted ? {
       allowedTools: payload.allowedTools,
       toolPolicies: payload.toolPolicies && typeof payload.toolPolicies === "object" ? payload.toolPolicies : {},
@@ -1716,7 +2179,7 @@ async function bridgeChat(user, message, payload, title, selection, jobContext =
   });
   if (result.pendingApproval) throw new Error("Tool approval is required in the Node UI for this job.");
   return {
-    reply: result.reply, toolsUsed: result.toolsUsed, target: result.target,
+    reply: result.reply, toolsUsed: result.toolsUsed, target: result.target, stats: result.stats || null,
     // Truthful model actually used (selection may have fallen back).
     modelUsed: deriveModelUsed(result.target) ?? selection?.modelUsed ?? null,
     conversationId: result.conversation.id
@@ -1758,7 +2221,12 @@ async function executeBridgeJob(job, context = {}) {
   audit(user.email, "bridge.job", `${type}:${job.id}`);
   // Job context carries the job id (and the Worker approval requester
   // bound to this bridge's config) into the chat engine.
-  const jobContext = { jobId: job.id || null, requestApproval: approvalRequesterForJob(context) };
+  const jobContext = {
+    jobId: job.id || null, requestApproval: approvalRequesterForJob(context),
+    onProgress: typeof context.onProgress === "function"
+      ? (info) => context.onProgress({ jobId: job.id || null, type, ...info }) : undefined
+  };
+  jobContext.onProgress?.({ phase: "starting", tokens: 0, elapsedMs: 0, model: selection?.modelUsed || null });
   const finish = async (pending, toolsUsed) => {
     const result = await pending;
     return result && typeof result === "object" && !Array.isArray(result)
@@ -1932,17 +2400,35 @@ async function bridgeLoop(cfg, runtime) {
           bridge.lastJobAt = now();
           bridge.lastJob = { id: String(job.id), type: String(job.type || "chat"), status: "running", at: now() };
           cfg.log(`[personalai] bridge claimed job ${job.id} (${bridge.lastJob.type}) as node ${cfg.identity.id}`);
-          await bridgeHeartbeat(cfg, "busy");
-          const progressTimer = setInterval(() => { bridgeHeartbeat(cfg, "busy").catch(() => {}); }, 15000);
+          const jobStartedAt = Date.now();
+          let jobProgress = { jobId: String(job.id), type: bridge.lastJob.type, phase: "starting", tokens: 0, elapsedMs: 0, model: verdict.selection?.modelUsed || null, at: now() };
+          bridge.lastJob = { ...bridge.lastJob, progress: jobProgress };
+          await bridgeHeartbeat(cfg, "busy", jobProgress);
+          const progressTimer = setInterval(() => {
+            jobProgress = { ...jobProgress, elapsedMs: Date.now() - jobStartedAt, at: now() };
+            bridge.lastJob = { ...bridge.lastJob, progress: jobProgress };
+            bridgeHeartbeat(cfg, "busy", jobProgress).catch(() => {});
+          }, 10000);
           progressTimer.unref?.();
           try {
-            const result = await cfg.executeJob(job, { identity: cfg.identity, declaration, verdict, cfg });
+            const result = await cfg.executeJob(job, {
+              identity: cfg.identity, declaration, verdict, cfg,
+              onProgress: (info) => {
+                jobProgress = {
+                  ...jobProgress, ...info, jobId: String(job.id),
+                  tokens: info.tokens ?? jobProgress.tokens,
+                  elapsedMs: Date.now() - jobStartedAt, at: now()
+                };
+                bridge.lastJob = { ...bridge.lastJob, progress: jobProgress };
+              }
+            });
             bridge.jobsCompleted += 1;
             bridge.lastJob = { ...bridge.lastJob, status: "done", at: now() };
             await bridgeReportResult(cfg, {
               id: job.id, status: "done", result: result ?? null,
               nodeId: cfg.identity.id,
-              modelUsed: result?.modelUsed ?? (jobNeedsModel(job) ? verdict.selection.modelUsed : null)
+              modelUsed: result?.modelUsed ?? (jobNeedsModel(job) ? verdict.selection.modelUsed : null),
+              ...(result?.stats ? { stats: result.stats } : {})
             });
           } catch (e) {
             bridge.jobsFailed += 1;
@@ -2055,6 +2541,50 @@ const CONNECTOR_STARTERS = [
   { name: "Gmail / Calendar (MCP)", transport: "stdio", command: "npx -y @modelcontextprotocol/server-gdrive", note: "Example only — configure your chosen Gmail/Calendar MCP server and credentials; nothing works until you add them." }
 ];
 
+// SSE chat streaming (v3.7.0): tokens reach the Node UI as the model
+// produces them. Events: status {phase,...}, token {delta,tokens,
+// elapsedMs}, done {conversationId,reply,toolsUsed,target,stats,
+// pendingApproval,stopped}, error {code,message,conversationId}.
+// Client disconnect (Stop button) aborts the model call.
+async function streamChatResponse(req, res, run) {
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform", Connection: "keep-alive",
+    "X-Accel-Buffering": "no", "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'self'"
+  });
+  const controller = new AbortController();
+  let finished = false;
+  const sendEvent = (event, data) => {
+    if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  let lastProgressAt = 0, lastPhase = "";
+  const sendProgress = (info) => {
+    const t = Date.now();
+    if (info?.phase === lastPhase && t - lastProgressAt < 1000) return;
+    lastProgressAt = t; lastPhase = info?.phase || "";
+    sendEvent("status", info);
+  };
+  const ping = setInterval(() => { if (!res.writableEnded) res.write(": ping\n\n"); }, 15000);
+  ping.unref?.();
+  res.on("close", () => { if (!finished) controller.abort(); });
+  try {
+    const result = await run({
+      signal: controller.signal,
+      onToken: (delta, info) => sendEvent("token", { delta, tokens: info?.tokens || 0, elapsedMs: info?.elapsedMs || 0, model: info?.model || null }),
+      onStatus: sendProgress,
+      onProgress: sendProgress
+    });
+    finished = true;
+    sendEvent("done", result);
+  } catch (e) {
+    finished = true;
+    sendEvent("error", { code: e.code || "CHAT_ERROR", message: e.message, conversationId: e.conversationId || null, partial: e.partial || null });
+  } finally {
+    clearInterval(ping);
+    if (!res.writableEnded) res.end();
+  }
+}
 async function handle(req, res) {
   const url = new URL(req.url, "http://localhost");
   const route = `${req.method} ${url.pathname}`;
@@ -2111,7 +2641,10 @@ async function handle(req, res) {
       return send(res, 200, {
         version: VERSION, setupRequired: !db.users.some((u) => !u.system), aiName: db.settings.aiName,
         ollamaOnline: state.online, localModels: state.models.length,
-        cloudProviders: db.providers.length, hasModel: state.models.length > 0 || db.providers.length > 0,
+        localModelNames: state.models.map((m) => m.name),
+        warmup: warmupState, chatConfig: chatConfig(),
+        cloudProviders: db.providers.length,
+        hasModel: state.models.some((m) => !isEmbeddingModel(m.name)) || db.providers.length > 0,
         bridge: { configured: bridgeStatus().configured, running: bridge.running, stoppedReason: bridge.stoppedReason }
       });
     }
@@ -2251,9 +2784,11 @@ async function handle(req, res) {
       const state = await ollamaModels();
       return send(res, 200, {
         ollamaOnline: state.online, local: state.models,
+        loaded: state.online ? await ollamaLoaded() : [],
+        warmup: warmupState, chatConfig: chatConfig(),
         cloud: db.providers.map((p) => ({ id: p.id, name: p.name, baseUrl: p.baseUrl, model: p.model })),
         pull: pullState, ramGuidance: RAM_GUIDANCE, routing: db.settings.routing,
-        hasModel: state.models.length > 0 || db.providers.length > 0
+        hasModel: state.models.some((m) => !isEmbeddingModel(m.name)) || db.providers.length > 0
       });
     }
     if (route === "POST /api/models/pull") {
@@ -2597,10 +3132,24 @@ async function handle(req, res) {
       if (!body.message?.trim()) return fail(res, 400, "VALIDATION", "Message required.");
       try {
         const result = await runChat(user, body);
-        return send(res, 200, { conversationId: result.conversation.id, reply: result.reply, toolsUsed: result.toolsUsed, target: result.target, pendingApproval: result.pendingApproval || null });
+        return send(res, 200, { conversationId: result.conversation.id, reply: result.reply, toolsUsed: result.toolsUsed, target: result.target, stats: result.stats || null, stopped: Boolean(result.stopped), pendingApproval: result.pendingApproval || null });
       } catch (e) {
-        return fail(res, e.code === "NO_MODEL" ? 400 : 502, e.code || "CHAT_ERROR", e.message);
+        return fail(res, ["NO_MODEL", "EMBEDDING_MODEL"].includes(e.code) ? 400 : 502, e.code || "CHAT_ERROR", e.message);
       }
+    }
+    if (route === "POST /api/chat/stream") {
+      if (!requireAuth()) return;
+      const body = await readBody(req);
+      if (!body.message?.trim()) return fail(res, 400, "VALIDATION", "Message required.");
+      return streamChatResponse(req, res, async (hooks) => {
+        const result = await runChat(user, { ...body, ...hooks });
+        return { conversationId: result.conversation.id, reply: result.reply, toolsUsed: result.toolsUsed, target: result.target, stats: result.stats || null, stopped: Boolean(result.stopped), pendingApproval: result.pendingApproval || null };
+      });
+    }
+    if (route === "POST /api/chat/approve/stream") {
+      if (!requireAuth()) return;
+      const { approvalId, approved } = await readBody(req);
+      return streamChatResponse(req, res, (hooks) => approveToolCall(user, approvalId, approved !== false, hooks));
     }
     if (route === "POST /api/chat/approve") {
       if (!requireAuth()) return;
@@ -2691,7 +3240,10 @@ function createServer() {
   return http.createServer((req, res) => { void handle(req, res); });
 }
 if (require.main === module) {
-  createServer().listen(PORT, HOST, () => console.log(`[personalai] v${VERSION} listening on ${HOST}:${PORT} (node: ${NODE_IDENTITY.id} [${NODE_IDENTITY.kind}], data: ${DATA_DIR}, ollama: ${OLLAMA_URL})`));
+  createServer().listen(PORT, HOST, () => {
+    console.log(`[personalai] v${VERSION} listening on ${HOST}:${PORT} (node: ${NODE_IDENTITY.id} [${NODE_IDENTITY.kind}], data: ${DATA_DIR}, ollama: ${OLLAMA_URL})`);
+    void warmUpModel(); // background, non-blocking; first chat is warm
+  });
 }
 module.exports = {
   createServer, VERSION,
@@ -2716,5 +3268,11 @@ module.exports = {
   _effectiveToolPolicy: effectiveToolPolicy,
   _toolDefinitionsForModel: toolDefinitionsForModel,
   _bridgeRequestApproval: bridgeRequestApproval,
-  _approvalStateOf: approvalStateOf
+  _approvalStateOf: approvalStateOf,
+  // v3.7.0 streaming chat (test hooks)
+  _thinkForModel: thinkForModel, _chatConfig: chatConfig,
+  _stripThinkContent: stripThinkContent, _isGarbageReply: isGarbageReply,
+  _trimMessages: trimMessages, _warmUpModel: warmUpModel,
+  _warmupState: () => warmupState, _resolveTarget: resolveTarget,
+  _runChat: runChat
 };

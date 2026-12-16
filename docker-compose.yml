@@ -18,6 +18,19 @@ services:
     environment:
       NODE_SECRET: "${NODE_SECRET:-}"
       OLLAMA_URL: "http://ollama:11434"
+      # Local chat speed (v3.7.0). These MUST be listed here or .env
+      # values never reach the app container (pre-v3.7.0 bug).
+      # think:false is forced for qwen3 in code; OLLAMA_THINK=true only
+      # affects non-qwen3 thinking models.
+      OLLAMA_THINK: "${OLLAMA_THINK:-false}"
+      OLLAMA_TIMEOUT_MS: "${OLLAMA_TIMEOUT_MS:-300000}"
+      OLLAMA_STALL_TIMEOUT_MS: "${OLLAMA_STALL_TIMEOUT_MS:-120000}"
+      OLLAMA_NUM_PREDICT: "${OLLAMA_NUM_PREDICT:-1024}"
+      OLLAMA_NUM_CTX: "${OLLAMA_NUM_CTX:-4096}"
+      OLLAMA_KEEP_ALIVE: "${OLLAMA_KEEP_ALIVE:-30m}"
+      OLLAMA_WARMUP: "${OLLAMA_WARMUP:-1}"
+      OLLAMA_WARMUP_MODEL: "${OLLAMA_WARMUP_MODEL:-}"
+      CHAT_HISTORY_MAX_MESSAGES: "${CHAT_HISTORY_MAX_MESSAGES:-24}"
       # Optional Telegram delivery for tasks/reminders (token only here,
       # chat ID can also be set in Settings):
       TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"

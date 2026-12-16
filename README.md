@@ -66,7 +66,9 @@ Preview without changing the machine:
 
 ## Features
 
-- Chat, personas, memory, knowledge/library, images, scheduled tasks,
+- Streaming chat (local Ollama + cloud) with dashboard/model status,
+  stop button, elapsed + tok/s, stuck-model protection; personas,
+  memory, knowledge/library, images, scheduled tasks,
   reminders, prompts, tools, custom tools, connectors, sandbox, model
   manager, users/admin, usage, audit and settings
 - Local Ollama models and/or cloud providers; first setup works with no
@@ -214,6 +216,15 @@ Copy `.env.example` to `.env` for manual installs. Important names:
 - `COMFYUI_URL`, `BROWSER_WS_ENDPOINT`
 - `PAI_DATA_DIR` (app+model bind-mount dir on the big partition;
   installer auto-detects, default `./data`)
+- Local chat speed (v3.7.0): `OLLAMA_THINK` (default `false`; qwen3 is
+  always `think:false`), `OLLAMA_NUM_CTX` (4096), `OLLAMA_NUM_PREDICT`
+  (1024), `OLLAMA_KEEP_ALIVE` (`30m`), `OLLAMA_WARMUP` (`1`),
+  `OLLAMA_WARMUP_MODEL`, `OLLAMA_TIMEOUT_MS` (300000),
+  `OLLAMA_STALL_TIMEOUT_MS` (120000 — abort with a clear error if the
+  model produces no token for this long), `CHAT_HISTORY_MAX_MESSAGES`
+  (24). Replies stream token-by-token in the Node UI and bridge jobs;
+  elapsed time + tok/s are shown per answer. Dashboard/Settings explain
+  the live values. Bigger context/reply/model = slower on CPU.
 - `PAI_BASE_IMAGE`, `PAI_INSTALL_BROWSER` (build mode; slim =
   `node:22-bookworm-slim` + `0`, required on InstaBox/small disks)
 
