@@ -1,6 +1,7 @@
 "use strict";
 /**
- * PersonalAI Node v3.4 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry.
+ * PersonalAI Node v3.6 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
+ * + tools/connectors declaration, per-job allowedTools/toolPolicies with Worker approvals, tool_test jobs.
  * More than a chatbot: chat + personas/memory/knowledge/images/tasks/
  * reminders/prompts, unified tools framework with approvals, custom
  * webhook + sandboxed JS tools, MCP connectors, Playwright browser tools,
@@ -15,7 +16,7 @@ const crypto = require("node:crypto");
 const { execFile, spawn } = require("node:child_process");
 const vm = require("node:vm");
 
-const VERSION = "3.5.0";
+const VERSION = "3.6.0";
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");
 const OLLAMA_URL = (process.env.OLLAMA_URL || "http://ollama:11434").replace(/\/$/, "");
 const PORT = Number(process.env.PORT || 8787);
@@ -702,6 +703,56 @@ function allTools() {
   }));
   return [...builtin, ...custom, ...mcp, ...plugin];
 }
+// ---------- tools/connectors declaration (v3.6, Worker v2.15 contract) ----------
+/**
+ * Heartbeat declaration extras so the Worker Fleet UI can show/pick this
+ * node's tools per chat. Exact public shape, NO secrets: tool params,
+ * webhook URLs/headers, connector URLs/commands/headers and secret refs
+ * are never included.
+ *   tools:      allTools() -> {id,name,description,kind,policy,enabled,danger}
+ *   connectors: db.connectors + plugin-manifest connectors ->
+ *               {id,name,kind,status,toolCount}
+ * Connector kind encodes transport ("mcp-http" | "mcp-stdio"). Status is
+ * honest about what this Node knows: a configured DB connector is
+ * "configured" until Discover caches its tools ("ready", toolCount>0);
+ * a plugin-manifest connector is only a starter template the owner has
+ * not imported yet ("available", toolCount = that plugin's MCP tools).
+ */
+function declaredTools() {
+  return allTools().map((t) => ({
+    id: t.id, name: t.name, description: t.description || "", kind: t.kind,
+    policy: t.policy, enabled: t.enabled !== false, danger: t.danger || "ask"
+  }));
+}
+function declaredConnectors() {
+  const configured = db.connectors.map((c) => {
+    const toolCount = (c.cachedTools || []).length;
+    return {
+      id: c.id, name: c.name, kind: `mcp-${c.transport || "http"}`,
+      status: toolCount > 0 ? "ready" : "configured", toolCount
+    };
+  });
+  const fromPlugins = PLUGINS.flatMap((plugin) => (plugin.connectors || []).map((c) => ({
+    id: `plugin:${plugin.id}:${slugifyNodeId(c.name) || "connector"}`,
+    name: c.name, kind: `mcp-${c.transport || "http"}`, status: "available",
+    toolCount: (plugin.tools || []).filter((t) => t.kind === "mcp").length
+  })));
+  return [...configured, ...fromPlugins];
+}
+/**
+ * Per-job tool policy (bridge chat payload toolPolicies). The payload
+ * policy governs auto vs ask for that job (the owner picked it in the
+ * Worker UI); a missing/invalid entry falls back to the local policy.
+ * Local hard limits always win: a disabled tool or local "never" is
+ * excluded no matter what the payload says, and payload "never"
+ * excludes the tool for that job too.
+ */
+function effectiveToolPolicy(toolId, toolPolicies) {
+  const local = toolSetting(toolId).policy;
+  if (local === "never") return "never";
+  const requested = toolPolicies && typeof toolPolicies === "object" ? toolPolicies[toolId] : undefined;
+  return ["auto", "ask", "never"].includes(requested) ? requested : local;
+}
 async function executeTool(user, toolId, args = {}) {
   const setting = toolSetting(toolId);
   if (!setting.enabled) throw new Error(`Tool ${toolId} is disabled.`);
@@ -773,8 +824,16 @@ async function executeTool(user, toolId, args = {}) {
     }
   }
 }
-function toolDefinitionsForModel() {
-  return allTools().filter((t) => t.enabled && toolSetting(t.id).policy !== "never").map((t) => ({
+function toolDefinitionsForModel(allowedTools, toolPolicies) {
+  // allowedTools undefined/null = legacy (every enabled, non-never tool).
+  // An array (even empty) = restricted job: only the intersection of
+  // allowedTools with enabled tools whose effective policy is not
+  // "never" is offered to the model.
+  const restricted = allowedTools !== undefined && allowedTools !== null;
+  const allowed = restricted ? new Set(Array.isArray(allowedTools) ? allowedTools.map(String) : []) : null;
+  return allTools().filter((t) => t.enabled
+    && effectiveToolPolicy(t.id, restricted ? toolPolicies : undefined) !== "never"
+    && (!allowed || allowed.has(t.id))).map((t) => ({
     type: "function",
     function: {
       name: t.id.replace(/[^a-zA-Z0-9_-]/g, "__"),
@@ -907,8 +966,24 @@ function systemPrompt(user, persona) {
 /**
  * Chat engine with tool loop + approvals.
  * Returns { reply, conversation, toolsUsed, pendingApproval? }
+ *
+ * v3.6 bridge jobs may restrict tools per job:
+ *   allowedTools  array of tool ids (present, even empty, = restricted
+ *                 job; absent = legacy behavior, all enabled tools)
+ *   toolPolicies  {toolId: "auto"|"ask"|"never"} for this job
+ *   jobId         bridge job id, carried into Worker approval requests
+ *   requestApproval async ({jobId, toolId, toolName, args}) ->
+ *                 {approved, status} — Worker approval round-trip for
+ *                 "ask" tools in a restricted job. Denied/expired/
+ *                 unavailable skips the tool with a note to the model
+ *                 (never executes, never blocks the whole reply).
+ * Restricted jobs only offer/execute allowedTools ∩ enabled, with
+ * "never" (local or payload) excluded — including a tool call the
+ * model hallucinates that was never offered.
  */
-async function runChat(user, { message, target, conversationId, personaId, useTools = true, title, autoApproveTools = false }) {
+async function runChat(user, { message, target, conversationId, personaId, useTools = true, title, autoApproveTools = false, allowedTools, toolPolicies, jobId, requestApproval }) {
+  const restricted = allowedTools !== undefined && allowedTools !== null;
+  const allowedSet = restricted ? new Set(Array.isArray(allowedTools) ? allowedTools.map(String) : []) : null;
   const chosen = await resolveTarget(target);
   let conversation = conversationId ? db.conversations.find((c) => c.id === conversationId && c.userId === user.id) : null;
   if (!conversation) {
@@ -917,7 +992,7 @@ async function runChat(user, { message, target, conversationId, personaId, useTo
   }
   const persona = db.personas.find((p) => p.id === (personaId || conversation.personaId) && p.userId === user.id);
   conversation.messages.push({ role: "user", content: String(message), at: now() });
-  const defs = useTools ? toolDefinitionsForModel() : [];
+  const defs = useTools ? toolDefinitionsForModel(restricted ? [...allowedSet] : undefined, toolPolicies) : [];
   const nameToId = Object.fromEntries(defs.map((d) => [d.function.name, d._realId]));
   const messages = [
     { role: "system", content: systemPrompt(user, persona) },
@@ -940,11 +1015,33 @@ async function runChat(user, { message, target, conversationId, personaId, useTo
       let args = call.function?.arguments ?? call.arguments ?? {};
       if (typeof args === "string") { try { args = JSON.parse(args); } catch { args = {}; } }
       const setting = toolSetting(toolId);
-      if (setting.policy === "never" || !setting.enabled) {
-        messages.push({ role: "tool", content: JSON.stringify({ error: `Tool ${toolId} is disabled by policy.` }), tool_call_id: call.id });
+      const policy = restricted ? effectiveToolPolicy(toolId, toolPolicies) : setting.policy;
+      const registryEntry = allTools().find((t) => t.id === toolId);
+      if ((allowedSet && !allowedSet.has(toolId)) || policy === "never" || !setting.enabled || registryEntry?.enabled === false) {
+        messages.push({ role: "tool", content: JSON.stringify({ error: `Tool ${toolId} is not allowed for this job (not in allowedTools, disabled, or policy "never"). Do not retry it; answer without it or say it is unavailable.` }), tool_call_id: call.id });
         continue;
       }
-      if (setting.policy === "ask" && !autoApproveTools) {
+      if (restricted && policy === "ask") {
+        // Worker approval round-trip (owner decides in the Worker UI).
+        let decision = { approved: false, status: "unavailable" };
+        if (typeof requestApproval === "function") {
+          try {
+            decision = await requestApproval({
+              jobId: jobId || null, toolId, toolName: registryEntry?.name || toolId, args
+            }) || decision;
+          } catch (e) { decision = { approved: false, status: "unavailable", error: e.message }; }
+        }
+        if (!decision.approved) {
+          const status = decision.status || "denied";
+          audit(user.email, "tool.approval_skipped", `${toolId}: ${status}${jobId ? ` (job ${jobId})` : ""}`);
+          messages.push({ role: "tool", content: JSON.stringify({
+            error: `Tool ${toolId} was not run: approval ${status}.`,
+            note: `The owner did not approve running ${toolId} for this job (approval ${status}). Do not retry this tool; continue without it and tell the user it was skipped.`
+          }), tool_call_id: call.id });
+          continue;
+        }
+        audit(user.email, "tool.approval_approved", `${toolId}${jobId ? ` (job ${jobId})` : ""}`);
+      } else if (!restricted && policy === "ask" && !autoApproveTools) {
         const approval = {
           id: uid(), userId: user.id, conversationId: conversation.id, toolId, args,
           target: chosen, messages, status: "pending", createdAt: now()
@@ -1043,10 +1140,14 @@ function startCron() {
 }
 
 
-// ---------- fleet declaration: models + capabilities (v3.3) ----------
+// ---------- fleet declaration: models + capabilities + tools (v3.3/v3.6) ----------
 /**
  * The Node declares to the Worker what it can actually do right now:
- *   { nodeId, name, kind, models: [..names..], capabilities: [..] }
+ *   { nodeId, name, kind, models: [..names..], capabilities: [..],
+ *     tools: [{id,name,description,kind,policy,enabled,danger}],
+ *     connectors: [{id,name,kind,status,toolCount}] }   (v3.6)
+ * tools/connectors are the public declaration shape only — no params,
+ * URLs, commands, headers or secret refs (see declaredTools()).
  * models = installed Ollama models (live /api/tags list, cached and
  * refreshed periodically — default every 60s, on heartbeat and before
  * evaluating a claimed job when the cache is stale) + the configured
@@ -1062,8 +1163,10 @@ function startCron() {
  *   custom     at least one enabled custom tool is defined
  *   image      image_generate enabled AND an engine is configured
  *              (ComfyUI URL or a cloud provider)
- * "ask" policy still counts: bridge jobs are owner-authorized and run
- * ask-policy tools without interactive approval (see bridge notes).
+ * "ask" policy still counts. Legacy bridge jobs (no allowedTools in
+ * the payload) are owner-authorized and run ask-policy tools without
+ * interactive approval; restricted jobs (allowedTools present) ask
+ * the owner via the Worker instead (see bridge notes).
  */
 const CAPABILITY_ORDER = ["chat", "browser", "screenshot", "code", "custom", "image"];
 const JOB_TYPE_CAPABILITY = { chat: "chat", browser: "browser", screenshot: "screenshot", code: "code", custom: "custom", image: "image" };
@@ -1105,6 +1208,10 @@ function buildDeclaration(identity = NODE_IDENTITY) {
     nodeId: identity.id, name: identity.name, kind: identity.kind,
     models: [...new Set([...localModels, ...cloudModels.map((c) => c.model)])],
     capabilities: nodeCapabilities({ localModels }),
+    // v3.6: tools/connectors declaration (public shape only, no secrets).
+    // Computed live on every declaration so tool/policy/connector edits
+    // show up on the next heartbeat without a restart.
+    tools: declaredTools(), connectors: declaredConnectors(),
     // Internal detail for routing/model selection; stripped from the
     // heartbeat body by publicDeclaration().
     localModels, cloudModels, ollamaOnline: declarationCache.ollamaOnline,
@@ -1113,7 +1220,8 @@ function buildDeclaration(identity = NODE_IDENTITY) {
 }
 const publicDeclaration = (declaration) => ({
   nodeId: declaration.nodeId, name: declaration.name, kind: declaration.kind,
-  models: declaration.models, capabilities: declaration.capabilities
+  models: declaration.models, capabilities: declaration.capabilities,
+  tools: declaration.tools || [], connectors: declaration.connectors || []
 });
 async function refreshDeclaration(identity = NODE_IDENTITY, { force = false, maxAgeMs = DECLARATION_REFRESH_MS } = {}) {
   if (force || Date.now() - declarationCache.at >= maxAgeMs) {
@@ -1266,9 +1374,13 @@ function evaluateJobForNode(job, declaration) {
  *   GET  {WORKER_URL}/api/node/claim     -> 204, {job:null}, or a job
  *        {id, type, payload, nodeId?, model?, capability?}
  *        (bare or wrapped as {job:{...}})
- *        type: chat | browser | screenshot | code | custom | image
+ *        type: chat | browser | screenshot | code | custom | image | tool_test
+ *        chat payload may carry allowedTools:[ids] +
+ *        toolPolicies:{id:"auto"|"ask"|"never"} (v3.6, see below);
+ *        tool_test payload is {toolId, args} (single preapproved tool)
  *   POST {WORKER_URL}/api/node/heartbeat {status, version, at, lastJobAt,
- *        nodeId, name, kind, models, capabilities}  (fleet declaration)
+ *        nodeId, name, kind, models, capabilities, tools, connectors}
+ *        (fleet declaration; tools/connectors carry no secrets)
  *   POST {WORKER_URL}/api/node/result    {id, status:"done", result,
  *        nodeId, modelUsed} | {id, status:"error", error, nodeId,
  *        modelUsed, reason?}
@@ -1291,10 +1403,22 @@ function evaluateJobForNode(job, declaration) {
  * best-effort suspend call is made after the idle stop.
  *
  * Trust model: a claimed job is owner-authorized (it could only be
- * queued for a node presenting the pairing secret), so "ask"-policy
- * tools run without an interactive approval for bridge jobs only.
- * Tools that are disabled or set to "never" are still refused.
- * Secret values are never logged or returned by the status API.
+ * queued for a node presenting the pairing secret).
+ * - Legacy job (no allowedTools in payload): "ask"-policy tools run
+ *   without an interactive approval, as before.
+ * - Restricted job (allowedTools present, v3.6): only allowedTools
+ *   ∩ enabled are offered/executed, "never" (local or payload) is
+ *   excluded, and an "ask" tool needs a Worker approval first:
+ *     POST {WORKER_URL}/api/node/approval
+ *          {nodeId, jobId, toolId, args, toolName}
+ *     GET  {WORKER_URL}/api/node/approval/:id   (poll 3s, up to 10min)
+ *   Approved -> execute; denied/expired/unavailable -> skip that tool
+ *   with a note to the model and finish the reply without it.
+ * - tool_test job: one named tool executed directly (the owner
+ *   pressing Test in the Worker UI is the approval), still refusing
+ *   disabled/"never" tools. Result {toolId, result, toolsUsed}.
+ * Chat/tool results include toolsUsed. Secret values are never
+ * logged or returned by the status API.
  */
 const bridge = {
   configured: false, running: false, stoppedReason: null, // "idle" | "manual" | null
@@ -1340,6 +1464,10 @@ function bridgeConfig(overrides = {}) {
     pollInitialMs: overrides.pollInitialMs ?? 5000,
     pollMaxMs: overrides.pollMaxMs ?? 60000,
     heartbeatMs: overrides.heartbeatMs ?? 60000,
+    // Worker approval round-trip for "ask" tools in restricted jobs:
+    // poll every 3s for up to 10 minutes (overridable for tests).
+    approvalPollMs: overrides.approvalPollMs ?? 3000,
+    approvalTimeoutMs: overrides.approvalTimeoutMs ?? 10 * 60 * 1000,
     instaboxApiKey: String(overrides.instaboxApiKey ?? process.env.INSTABOX_API_KEY ?? ""),
     instaboxMachineId: String(overrides.instaboxMachineId ?? process.env.INSTABOX_MACHINE_ID ?? ""),
     instaboxBaseUrl: String(overrides.instaboxBaseUrl ?? "https://api.instabox.sh").replace(/\/$/, ""),
@@ -1368,6 +1496,7 @@ function bridgeStatus() {
     identity: publicNodeIdentity(identity),
     declaredModels: declaration.models,
     capabilities: declaration.capabilities,
+    declaredTools: declaration.tools, declaredConnectors: declaration.connectors,
     declaredAt: declaration.declaredAt,
     configured: envSet.WORKER_URL && envSet.NODE_PAIRING_SECRET,
     instaboxConfigured: envSet.INSTABOX_API_KEY && envSet.INSTABOX_MACHINE_ID,
@@ -1435,6 +1564,76 @@ async function bridgeReleaseJob(cfg, job, verdict) {
   return "reported-failed";
 }
 
+// ----- Worker approval round-trip (v3.6 restricted jobs) -----
+/**
+ * Ask the owner (via the Worker UI) before running an "ask"-policy tool
+ * in a restricted bridge job. Same auth as every bridge call
+ * (x-node-secret pairing secret + x-node-id, via bridgeWorkerFetch):
+ *   POST /api/node/approval {nodeId, jobId, toolId, args, toolName}
+ *   GET  /api/node/approval/:id   poll every approvalPollMs (3s)
+ *                                 until decided or approvalTimeoutMs (10min)
+ * Response shapes are read tolerantly ({id,status}, {approval:{...}},
+ * {approvalId}, explicit approved boolean) so a Worker that decides
+ * immediately in the POST response also works. Any failure (non-2xx,
+ * network, no id, timeout) resolves {approved:false, status} — the
+ * caller skips the tool; approval problems never execute anything and
+ * never fail the whole job.
+ */
+function approvalStateOf(data) {
+  const obj = (data && typeof data === "object" && (data.approval || data)) || {};
+  const id = obj.id || obj.approvalId || data?.id || data?.approvalId || null;
+  let status = String(obj.status || obj.state || "").trim().toLowerCase();
+  if (!status && obj.approved === true) status = "approved";
+  if (!status && obj.approved === false) status = "denied";
+  if (["approved", "approve", "allowed", "granted"].includes(status)) status = "approved";
+  else if (["denied", "deny", "rejected", "reject", "declined"].includes(status)) status = "denied";
+  else if (["expired", "timeout", "timed_out"].includes(status)) status = "expired";
+  else if (status) status = "pending";
+  return { id: id ? String(id) : null, status: status || null };
+}
+async function bridgeRequestApproval(cfg, { jobId, toolId, toolName, args }) {
+  let created;
+  try {
+    const res = await bridgeWorkerFetch(cfg, "/api/node/approval", {
+      method: "POST", timeoutMs: 30000,
+      body: { nodeId: cfg.identity.id, jobId: jobId || null, toolId, args: args || {}, toolName: toolName || toolId }
+    });
+    if (!res.ok) return { approved: false, status: "unavailable", error: `Worker approval request failed (${res.status}).` };
+    created = approvalStateOf(await res.json().catch(() => null));
+  } catch (e) {
+    return { approved: false, status: "unavailable", error: e.message };
+  }
+  if (created.status === "approved") return { approved: true, status: "approved", approvalId: created.id };
+  if (created.status === "denied" || created.status === "expired")
+    return { approved: false, status: created.status, approvalId: created.id };
+  if (!created.id) return { approved: false, status: "unavailable", error: "Worker approval response carried no approval id." };
+  const pollMs = Math.max(10, cfg.approvalPollMs ?? 3000);
+  const deadline = Date.now() + Math.max(pollMs, cfg.approvalTimeoutMs ?? 10 * 60 * 1000);
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(1, deadline - Date.now()))));
+    let state;
+    try {
+      const res = await bridgeWorkerFetch(cfg, `/api/node/approval/${encodeURIComponent(created.id)}`, { timeoutMs: 30000 });
+      if (!res.ok) continue; // transient Worker error: keep polling until the deadline
+      state = approvalStateOf(await res.json().catch(() => null));
+    } catch { continue; }
+    if (state.status === "approved") return { approved: true, status: "approved", approvalId: created.id };
+    if (state.status === "denied" || state.status === "expired")
+      return { approved: false, status: state.status, approvalId: created.id };
+  }
+  return { approved: false, status: "expired", approvalId: created.id };
+}
+function approvalRequesterForJob(context = {}) {
+  // Explicit injection wins (tests / direct callers), then the poll
+  // loop's bridge config, then env config for direct execution.
+  if (typeof context.requestApproval === "function") return context.requestApproval;
+  const cfg = context.cfg
+    || (context.workerUrl && context.secret ? bridgeConfig(context) : null)
+    || (process.env.WORKER_URL && process.env.NODE_PAIRING_SECRET ? bridgeConfig() : null);
+  if (!cfg) return null;
+  return (request) => bridgeRequestApproval(cfg, request);
+}
+
 // ----- job execution: reuse runChat / executeTool -----
 function bridgeOwner() {
   return db.users.find((u) => u.role === "owner") || db.users.find((u) => u.role === "admin") || null;
@@ -1455,7 +1654,8 @@ function bridgeTarget(payload) {
 }
 async function bridgeDirectTool(user, toolId, args) {
   const setting = toolSetting(toolId);
-  if (!setting.enabled || setting.policy === "never")
+  const registryEntry = allTools().find((t) => t.id === toolId);
+  if (!setting.enabled || setting.policy === "never" || registryEntry?.enabled === false)
     throw new Error(`Tool ${toolId} is disabled by policy in Node Settings.`);
   return executeTool(user, toolId, args || {});
 }
@@ -1473,9 +1673,22 @@ function bridgeAttachScreenshot(result) {
     return { ...result, screenshotBase64: fs.readFileSync(file).toString("base64"), screenshotMime: "image/png" };
   } catch { return result; }
 }
-async function bridgeChat(user, message, payload, title, selection) {
+async function bridgeChat(user, message, payload, title, selection, jobContext = {}) {
+  // v3.6: allowedTools present in the payload = restricted job. The
+  // job id + Worker approval requester travel into the chat engine;
+  // without allowedTools the legacy owner-authorized behavior is kept
+  // (ask tools run without interactive approval).
+  const restricted = payload && typeof payload === "object"
+    && payload.allowedTools !== undefined && payload.allowedTools !== null;
   const result = await runChat(user, {
-    message, target: selection?.target || bridgeTarget(payload), autoApproveTools: true, title
+    message, target: selection?.target || bridgeTarget(payload),
+    autoApproveTools: !restricted, title,
+    ...(restricted ? {
+      allowedTools: payload.allowedTools,
+      toolPolicies: payload.toolPolicies && typeof payload.toolPolicies === "object" ? payload.toolPolicies : {},
+      jobId: jobContext.jobId || null,
+      requestApproval: jobContext.requestApproval || null
+    } : {})
   });
   if (result.pendingApproval) throw new Error("Tool approval is required in the Node UI for this job.");
   return {
@@ -1519,42 +1732,46 @@ async function executeBridgeJob(job, context = {}) {
   const text = bridgePayloadText(payload);
   const obj = payload && typeof payload === "object" ? payload : {};
   audit(user.email, "bridge.job", `${type}:${job.id}`);
-  const finish = async (pending) => {
+  // Job context carries the job id (and the Worker approval requester
+  // bound to this bridge's config) into the chat engine.
+  const jobContext = { jobId: job.id || null, requestApproval: approvalRequesterForJob(context) };
+  const finish = async (pending, toolsUsed) => {
     const result = await pending;
     return result && typeof result === "object" && !Array.isArray(result)
-      ? { ...result, modelUsed: result.modelUsed ?? (jobNeedsModel(job) ? selection.modelUsed : null), nodeId: identity.id }
+      ? { ...result, ...(toolsUsed && result.toolsUsed === undefined ? { toolsUsed } : {}),
+          modelUsed: result.modelUsed ?? (jobNeedsModel(job) ? selection.modelUsed : null), nodeId: identity.id }
       : result;
   };
   switch (type) {
     case "chat": {
       if (!text) throw new Error("chat job payload needs message/prompt/text.");
-      return finish(bridgeChat(user, text, obj, `🌉 Bridge: ${text.slice(0, 50)}`, selection));
+      return finish(bridgeChat(user, text, obj, `🌉 Bridge: ${text.slice(0, 50)}`, selection, jobContext));
     }
     case "browser": {
       if (obj.url && obj.action === "click")
-        return finish(bridgeAttachScreenshot(await bridgeDirectTool(user, "browser_click", { url: obj.url, selector: obj.selector, screenshot: Boolean(obj.screenshot) })));
+        return finish(bridgeAttachScreenshot(await bridgeDirectTool(user, "browser_click", { url: obj.url, selector: obj.selector, screenshot: Boolean(obj.screenshot) })), ["browser_click"]);
       if (obj.url && obj.action === "type")
-        return finish(bridgeAttachScreenshot(await bridgeDirectTool(user, "browser_type", { url: obj.url, selector: obj.selector, text: obj.text || "", submit: Boolean(obj.submit), screenshot: Boolean(obj.screenshot) })));
+        return finish(bridgeAttachScreenshot(await bridgeDirectTool(user, "browser_type", { url: obj.url, selector: obj.selector, text: obj.text || "", submit: Boolean(obj.submit), screenshot: Boolean(obj.screenshot) })), ["browser_type"]);
       if (obj.url && !text)
-        return finish(bridgeAttachScreenshot(await bridgeDirectTool(user, "browser_open", { url: obj.url, screenshot: Boolean(obj.screenshot) })));
+        return finish(bridgeAttachScreenshot(await bridgeDirectTool(user, "browser_open", { url: obj.url, screenshot: Boolean(obj.screenshot) })), ["browser_open"]);
       if (!text && !obj.url) throw new Error("browser job payload needs url and/or message.");
       const hint = obj.url
         ? `Use the browser_open tool on ${obj.url}, then answer this task from the page content:\n\n${text}`
         : `Use the browser tools (browser_open/browser_screenshot) and web_search as needed for this task:\n\n${text}`;
-      return finish(bridgeChat(user, hint, obj, `🌉 Bridge browser: ${(text || obj.url).slice(0, 50)}`, selection));
+      return finish(bridgeChat(user, hint, obj, `🌉 Bridge browser: ${(text || obj.url).slice(0, 50)}`, selection, jobContext));
     }
     case "screenshot": {
-      if (obj.url) return finish(bridgeAttachScreenshot(await bridgeDirectTool(user, "browser_screenshot", { url: obj.url })));
+      if (obj.url) return finish(bridgeAttachScreenshot(await bridgeDirectTool(user, "browser_screenshot", { url: obj.url })), ["browser_screenshot"]);
       if (!text) throw new Error("screenshot job payload needs url or message.");
-      return finish(bridgeChat(user, `Use the browser_screenshot tool for this request and describe what you see:\n\n${text}`, obj, "🌉 Bridge screenshot", selection));
+      return finish(bridgeChat(user, `Use the browser_screenshot tool for this request and describe what you see:\n\n${text}`, obj, "🌉 Bridge screenshot", selection, jobContext));
     }
     case "code": {
-      if (obj.command) return finish(bridgeDirectTool(user, "sandbox_run", { command: String(obj.command) }));
+      if (obj.command) return finish(bridgeDirectTool(user, "sandbox_run", { command: String(obj.command) }), ["sandbox_run"]);
       if (!text && !obj.code) throw new Error("code job payload needs command, code, or message.");
       const hint = obj.code
         ? `Run this ${obj.language || ""} code in the coding sandbox (file_write + sandbox_run) and report the output:\n\n\`\`\`\n${obj.code}\n\`\`\`\n\n${text}`
         : `Use the coding sandbox tools (file_list/file_read/file_write/sandbox_run/git_info) for this task and report what you did:\n\n${text}`;
-      return finish(bridgeChat(user, hint, obj, `🌉 Bridge code: ${(text || "run code").slice(0, 50)}`, selection));
+      return finish(bridgeChat(user, hint, obj, `🌉 Bridge code: ${(text || "run code").slice(0, 50)}`, selection, jobContext));
     }
     case "custom": {
       const wanted = obj.toolId || obj.tool || obj.toolName || obj.name;
@@ -1565,19 +1782,31 @@ async function executeBridgeJob(job, context = {}) {
           if (!tool) throw new Error(`Custom tool not found on this Node: ${toolId}`);
           toolId = `custom:${tool.id}`;
         }
-        return finish(bridgeDirectTool(user, toolId, obj.args || obj.input || {}));
+        return finish(bridgeDirectTool(user, toolId, obj.args || obj.input || {}), [toolId]);
       }
       if (!text) throw new Error("custom job payload needs tool/toolId or message.");
       const names = db.customTools.filter((t) => t.enabled !== false).map((t) => t.name).join(", ") || "(none defined)";
-      return finish(bridgeChat(user, `Use the most suitable custom tool for this task. Available custom tools: ${names}.\n\n${text}`, obj, "🌉 Bridge custom tool", selection));
+      return finish(bridgeChat(user, `Use the most suitable custom tool for this task. Available custom tools: ${names}.\n\n${text}`, obj, "🌉 Bridge custom tool", selection, jobContext));
     }
     case "image": {
       const prompt = obj.prompt || text;
       if (!prompt) throw new Error("image job payload needs prompt/message.");
-      return finish(bridgeAttachImage(await bridgeDirectTool(user, "image_generate", { prompt: String(prompt) })));
+      return finish(bridgeAttachImage(await bridgeDirectTool(user, "image_generate", { prompt: String(prompt) })), ["image_generate"]);
+    }
+    case "tool_test": {
+      // Single tool, executed directly: the owner pressing Test in the
+      // Worker UI is the approval ("ask" runs), but local disabled /
+      // "never" policy is still respected. Honest errors (unknown or
+      // disabled tool, tool failure) fail the job with that message.
+      const toolId = String(obj.toolId || "").trim();
+      if (!toolId) throw new Error("tool_test job payload needs toolId.");
+      if (!allTools().some((t) => t.id === toolId))
+        throw new Error(`Tool not found on this Node: ${toolId} (not in the declared tools list).`);
+      const result = await bridgeDirectTool(user, toolId, obj.args && typeof obj.args === "object" ? obj.args : {});
+      return finish({ toolId, result, toolsUsed: [toolId] });
     }
     default:
-      throw new Error(`Unknown bridge job type: ${type} (expected chat, browser, screenshot, code, custom or image).`);
+      throw new Error(`Unknown bridge job type: ${type} (expected chat, browser, screenshot, code, custom, image or tool_test).`);
   }
 }
 
@@ -1677,7 +1906,7 @@ async function bridgeLoop(cfg, runtime) {
           cfg.log(`[personalai] bridge claimed job ${job.id} (${bridge.lastJob.type}) as node ${cfg.identity.id}`);
           await bridgeHeartbeat(cfg, "busy");
           try {
-            const result = await cfg.executeJob(job, { identity: cfg.identity, declaration, verdict });
+            const result = await cfg.executeJob(job, { identity: cfg.identity, declaration, verdict, cfg });
             bridge.jobsCompleted += 1;
             bridge.lastJob = { ...bridge.lastJob, status: "done", at: now() };
             await bridgeReportResult(cfg, {
@@ -2444,5 +2673,12 @@ module.exports = {
   _bridgeIdleMinutes: bridgeIdleMinutes,
   _plugins: () => PLUGINS, _pluginErrors: () => PLUGIN_LOAD.errors,
   _loadPlugins: loadPlugins, _validatePluginManifest: validatePluginManifest,
-  _allTools: allTools, _executeTool: executeTool
+  _allTools: allTools, _executeTool: executeTool,
+  // v3.6 tools declaration / per-job policies / Worker approvals
+  _declaredTools: declaredTools, _declaredConnectors: declaredConnectors,
+  _publicDeclaration: publicDeclaration,
+  _effectiveToolPolicy: effectiveToolPolicy,
+  _toolDefinitionsForModel: toolDefinitionsForModel,
+  _bridgeRequestApproval: bridgeRequestApproval,
+  _approvalStateOf: approvalStateOf
 };

@@ -1,8 +1,8 @@
 {
   "name": "personalai-node",
-  "version": "3.5.0",
+  "version": "3.6.0",
   "private": true,
-  "description": "PersonalAI Node v3.5 \u2014 full VM/VPS edition: tools, custom tools, MCP connectors, browser, sandbox, local+cloud AI, Worker wake bridge, fleet identity/declaration",
+  "description": "PersonalAI Node v3.6 \u2014 full VM/VPS edition: tools, custom tools, MCP connectors, browser, sandbox, local+cloud AI, Worker wake bridge, fleet identity/declaration, tools/connectors declaration + per-job tool policies/approvals",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",

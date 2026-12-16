@@ -136,6 +136,18 @@ The Node polls the Worker, declares installed models/capabilities, claims
 jobs routed to it or matching unrouted jobs, executes them, and posts results
 back. Register the exact `NODE_ID` in the Worker Fleet UI.
 
+Since v3.6 the heartbeat declaration also lists this node's **tools**
+(builtin/custom/MCP/plugin, as `{id, name, description, kind, policy,
+enabled, danger}`) and **connectors** (`{id, name, kind, status,
+toolCount}`) — public shape only, never URLs, commands, headers or
+secrets — so the Worker can offer per-chat tool selection. A chat job
+may then carry `allowedTools` + `toolPolicies` (`auto`/`ask`/`never`
+per tool): only allowed, enabled, non-`never` tools run, and an `ask`
+tool waits for your approval in the Worker UI (polled every 3s, up to
+10 minutes; denied/expired skips just that tool). Jobs without
+`allowedTools` keep the legacy behavior. The Worker can also send a
+`tool_test` job to run one declared tool directly. See FLEET-SETUP.md.
+
 Multiple nodes are supported: give every machine a unique `NODE_ID`, for
 example `proxmox-1`, `instabox-1`, `oracle-1`, `vps-1`. The Worker can route
 by model/capability, wake supported sleeping nodes, and fall back to another
