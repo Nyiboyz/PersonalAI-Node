@@ -1,0 +1,121 @@
+# PersonalAI Node v3.3 — full VM/VPS edition + Worker wake bridge + fleet identity.
+# Security defaults: app only on 127.0.0.1, Ollama NO published port.
+# Remote access via Twingate (recommended; Tailscale blocked in Myanmar) — never port-forward 8787.
+services:
+  app:
+    container_name: personalai-app
+    build: .
+    restart: unless-stopped
+    environment:
+      NODE_SECRET: "${NODE_SECRET:-}"
+      OLLAMA_URL: "http://ollama:11434"
+      # Optional Telegram delivery for tasks/reminders (token only here,
+      # chat ID can also be set in Settings):
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+      # Optional local image generation:
+      COMFYUI_URL: "${COMFYUI_URL:-}"
+      COMFY_CHECKPOINT: "${COMFY_CHECKPOINT:-sd_xl_base_1.0.safetensors}"
+      # Optional remote Playwright server instead of bundled Chromium:
+      BROWSER_WS_ENDPOINT: "${BROWSER_WS_ENDPOINT:-}"
+      # Fleet identity (v3.3): stable node id/name/kind declared to the
+      # Worker. NODE_ID empty = generated once + persisted in app-data
+      # volume. Register the exact id in the Worker Fleet UI.
+      # NODE_KIND: proxmox | instabox | oracle | modal | vps | other
+      NODE_ID: "${NODE_ID:-}"
+      NODE_NAME: "${NODE_NAME:-}"
+      NODE_KIND: "${NODE_KIND:-other}"
+      # Wake bridge (optional): Worker queues jobs, this Node polls + executes.
+      # Idle stop lets InstaBox/VM auto-pause; no keepalive. 0=never (always-on
+      # Proxmox/Oracle/VPS nodes). See docs/INSTABOX-SETUP.md + docs/FLEET-SETUP.md.
+      WORKER_URL: "${WORKER_URL:-}"
+      NODE_PAIRING_SECRET: "${NODE_PAIRING_SECRET:-}"
+      NODE_IDLE_STOP_MINUTES: "${NODE_IDLE_STOP_MINUTES:-10}"
+      INSTABOX_API_KEY: "${INSTABOX_API_KEY:-}"
+      INSTABOX_MACHINE_ID: "${INSTABOX_MACHINE_ID:-}"
+    ports:
+      - "127.0.0.1:${APP_PORT:-8787}:8787"
+    volumes:
+      - app-data:/data
+    depends_on:
+      - ollama
+    # Browser + sandbox need headroom; adjust to your VM.
+    mem_limit: 4g
+    cpus: 2.0
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: personalai-ollama
+    restart: unless-stopped
+    # No ports published: only the app container can reach Ollama.
+    volumes:
+      - ollama-data:/root/.ollama
+    # GPU (optional, NVIDIA): uncomment below.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Optional ComfyUI for local image generation (GPU recommended).
+  # Start with the "comfyui" profile, then set COMFYUI_URL=http://comfyui:8188
+  comfyui:
+    image: yanwk/comfyui-boot:latest
+    container_name: personalai-comfyui
+    profiles: ["comfyui"]
+    restart: unless-stopped
+    volumes:
+      - comfyui-data:/root
+    # GPU strongly recommended — uncomment the deploy block from ollama.
+
+  # Optional Tailscale sidecar — profile "tailscale", needs TS_AUTHKEY.
+  # App answers on your tailnet at http://personalai-node:8787 (MagicDNS).
+  tailscale:
+    image: tailscale/tailscale:latest
+    container_name: personalai-tailscale
+    profiles: ["tailscale"]
+    network_mode: "service:app"
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    environment:
+      TS_AUTHKEY: "${TS_AUTHKEY:-}"
+      TS_HOSTNAME: "personalai-node"
+      TS_STATE_DIR: "/var/lib/tailscale"
+    volumes:
+      - tailscale-data:/var/lib/tailscale
+    restart: unless-stopped
+
+  # Twingate connector — profile "twingate" (use where Tailscale is unavailable).
+  # In Twingate Admin: create Remote Network + Connector (Docker), copy tokens
+  # into .env, and add Resource: personalai-app port 8787 (or VM LAN IP:8787).
+  # Connector dials OUT only — no inbound ports opened.
+  twingate:
+    image: twingate/connector:latest
+    container_name: personalai-twingate
+    profiles: ["twingate"]
+    environment:
+      TWINGATE_NETWORK: "${TWINGATE_NETWORK:-}"
+      TWINGATE_ACCESS_TOKEN: "${TWINGATE_ACCESS_TOKEN:-}"
+      TWINGATE_REFRESH_TOKEN: "${TWINGATE_REFRESH_TOKEN:-}"
+      TWINGATE_LABEL_HOSTNAME: "personalai-node"
+    restart: unless-stopped
+    sysctls:
+      net.ipv4.ping_group_range: "0 2147483647"
+
+volumes:
+  app-data:
+  ollama-data:
+  comfyui-data:
+  tailscale-data:

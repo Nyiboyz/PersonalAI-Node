@@ -1,0 +1,17 @@
+{
+  "name": "personalai-node",
+  "version": "3.3.0",
+  "private": true,
+  "description": "PersonalAI Node v3.3 \u2014 full VM/VPS edition: tools, custom tools, MCP connectors, browser, sandbox, local+cloud AI, Worker wake bridge, fleet identity/declaration",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "optionalDependencies": {
+    "playwright": "1.49.0"
+  }
+}
