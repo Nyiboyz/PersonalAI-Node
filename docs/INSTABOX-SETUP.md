@@ -28,28 +28,54 @@ Telegram -> Worker (always on, queues job, wakes machine)
   makes outbound HTTPS calls to the Worker. Keep the app on
   `127.0.0.1:8787` as shipped; never port-forward 8787.
 
-## 2. Slim install (20 GiB disk is the constraint)
+## 2. Slim install (20 GiB disk is the constraint) — REQUIRED
 
-Copy this `node-v330` folder to the machine, then build the **slim**
-image (no bundled Chromium) and start only app + Ollama:
+> ⚠️ Do **not** build the default Playwright/Chromium image here. Its
+> build fills the 20 GiB disk and dies with
+> `failed to solve: ... no space left on device` (hit live 2026-12-16).
+> The installer now auto-selects slim for `instabox` (also for free
+> disk <40 GB or RAM ≤8 GB); the manual equivalent is below.
+
+**One-command (recommended)** — answer node kind `instabox`, access
+`1` (localhost), model `qwen3:4b` (+ optional `nomic-embed-text`):
 
 ```bash
-cd node-v330
-cp .env.example .env   # then edit .env, see step 3
-docker compose build --build-arg INSTALL_BROWSER=0 --build-arg BASE_IMAGE=node:22-bookworm-slim
-docker compose up -d
+curl -fsSL https://raw.githubusercontent.com/Nyiboyz/PersonalAI-Node/main/install.sh | bash
+# wizard prints: 🧱 Build: slim (no bundled Chromium) — auto-selected
 ```
+
+**Manual equivalent:**
+
+```bash
+cd ~/personalai-node
+cp .env.example .env   # then edit .env, see step 3 — keep these two lines:
+#   PAI_BASE_IMAGE=node:22-bookworm-slim
+#   PAI_INSTALL_BROWSER=0
+docker compose up -d --build
+```
+
+(`docker-compose.yml` passes `PAI_BASE_IMAGE` / `PAI_INSTALL_BROWSER`
+from `.env` as build args — no `--build-arg` flags needed.)
+
+**Recovery if a full build already filled the disk:**
+
+```bash
+df -h                        # confirm what is full
+docker system prune -af      # unused images + build cache; volumes/models KEPT
+cd ~/personalai-node
+PAI_BROWSER=0 ./install.sh   # slim rebuild; .env/data preserved
+```
+
+Never run `docker volume prune` — that deletes chats and models.
 
 Trade-off, honestly: with the slim image, `browser`/`screenshot` bridge
 jobs fail with "Playwright is not installed" unless you set
-`BROWSER_WS_ENDPOINT` to a remote Playwright server. If browser jobs
-matter more than disk, use the default build instead
-(`docker compose up -d --build`) and accept the larger image in the
-budget below — it still fits if you keep to one small model.
-
-On 8 GiB RAM, also lower the app memory cap in `docker-compose.yml`
-(`mem_limit: 4g` → `2g` for the slim build) so Ollama + `qwen3:4b`
-have room. Do not enable the ComfyUI profile on this machine.
+`BROWSER_WS_ENDPOINT` to a remote Playwright server. Route browser jobs
+to a bigger node (Proxmox/Oracle) in the Worker Fleet instead — that is
+what the fleet is for. Do not enable the ComfyUI profile on this
+machine. On 8 GiB RAM you may also lower the app memory cap in
+`docker-compose.yml` (`mem_limit: 4g` → `2g`) so Ollama + `qwen3:4b`
+have room.
 
 ## 3. Environment (.env next to docker-compose.yml)
 
@@ -68,6 +94,10 @@ WORKER_URL=https://<your-worker-host>
 NODE_PAIRING_SECRET=<same-secret-as-worker>
 # Stop polling after this many idle minutes (default 10)
 NODE_IDLE_STOP_MINUTES=10
+
+# Slim build (required on 20 GiB — see step 2)
+PAI_BASE_IMAGE=node:22-bookworm-slim
+PAI_INSTALL_BROWSER=0
 
 # Optional: after idle stop, ask InstaBox to suspend this machine
 # (POST https://api.instabox.sh/v1/machines/<id>/suspend).
@@ -176,4 +206,8 @@ in Myanmar, which is why Twingate is the documented path.
 - **"idle-stopped" and jobs not claimed** — by design after idle.
   Wake the machine (Worker side) or press Restart polling in Settings
   while you're using the UI; a plain app restart also resumes polling.
-- **Disk full** — see budget above; check `docker system df` first.
+- **Disk full / build dies `no space left on device`** — you built the
+  full Playwright image. Recover: `df -h`, then
+  `docker system prune -af` (keeps volumes/models), then
+  `PAI_BROWSER=0 ./install.sh` for the slim build. See step 2 + budget
+  above; check `docker system df` for what is using space.

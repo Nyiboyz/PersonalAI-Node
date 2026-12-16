@@ -29,7 +29,30 @@ The wizard asks for:
 - local models from an efficiency table, custom Ollama model, custom
   Hugging Face GGUF URL, or cloud-only
 
-Then the installer checks CPU/RAM/disk, offers swap on small machines,
+**Slim by default — for every install, even 60GB+ machines (v3.4):**
+total disk size is not what matters; Docker writes to its data-root
+(`/var/lib/docker` / containerd), often a small root partition while the
+big space is on `/data` or `/home`. Bundling Chromium into the app image
+filled that partition (`no space left on device`) even on 60GB+ storage.
+So the main app is always slim (`node:22-bookworm-slim` + small
+`playwright-core` client), and browser/screenshot tools run in a
+**separate optional service** that can never block the app:
+
+```bash
+docker compose --profile browser up -d
+# .env: BROWSER_WS_ENDPOINT=ws://browser:3000/
+```
+
+The wizard offers that service only when the **Docker partition**
+specifically has room; preflight prints `df -h`/`df -i`, the Docker root
+dir and its free space, and guides moving Docker's data-root to
+`/data/docker` when it is under 15GB free. Full explanation + recovery:
+[docs/DISK-FULL-FIX.md](docs/DISK-FULL-FIX.md). Bundled-Chromium build is
+opt-in only (`PAI_BUNDLED_BROWSER=1`).
+
+Then the installer checks CPU/RAM/disk (and stops with a clear message
+plus recovery commands if free disk cannot hold Docker + Ollama + your
+chosen models), offers swap on small machines,
 installs Docker Engine + Compose and basic tools if missing, clones this
 repo to `~/personalai-node`, writes `.env` with mode `600`, starts the stack,
 pulls selected Ollama models, waits for health, and checks Fleet heartbeat
@@ -50,7 +73,7 @@ Preview without changing the machine:
   model installed
 - Unified tools with `auto` / `ask` / `never` approval policies
 - Custom webhook and sandboxed JavaScript tools
-- MCP connectors/plugins
+- MCP connectors + drop-in **plugins** (`plugins/*/plugin.json`, see [docs/PLUGINS.md](docs/PLUGINS.md)) — add many tools/connectors
 - Playwright browser/screenshot tools and coding sandbox
 - Knowledge search with Myanmar keyword search and optional embeddings
 - Multi-user owner/admin/member roles and per-user data isolation
@@ -173,15 +196,37 @@ Copy `.env.example` to `.env` for manual installs. Important names:
 - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`
 - `INSTABOX_API_KEY`, `INSTABOX_MACHINE_ID` (optional suspend call)
 - `COMFYUI_URL`, `BROWSER_WS_ENDPOINT`
+- `PAI_BASE_IMAGE`, `PAI_INSTALL_BROWSER` (build mode; slim =
+  `node:22-bookworm-slim` + `0`, required on InstaBox/small disks)
 
 Values belong only in local `.env` or the provider dashboard. `.env` is
 git-ignored.
+
+## Recovery: "no space left on device" during build
+
+Seen on 20 GiB InstaBox **and on 60GB+ machines** whose Docker partition
+is small. v3.4 slim-default + Docker-partition checks prevent it; to
+recover a machine that already failed:
+
+```bash
+df -h; df -i                 # which partition/inodes are actually full?
+docker info | grep -i "docker root"
+docker builder prune -af && docker image prune -af   # cache/images (volumes kept)
+cd ~/personalai-node
+./install.sh                 # re-run: slim default, data preserved
+```
+
+Still full? Move Docker's data-root to `/data/docker` — step-by-step in
+[docs/DISK-FULL-FIX.md](docs/DISK-FULL-FIX.md).
+Never run `docker volume prune` — that deletes your chats and models.
 
 ## Documentation
 
 - [Fleet setup](docs/FLEET-SETUP.md)
 - [InstaBox setup](docs/INSTABOX-SETUP.md)
 - [Twingate setup](docs/TWINGATE-SETUP.md)
+- [Plugins: add tools/connectors](docs/PLUGINS.md)
+- [Disk-full fix (60GB+ too)](docs/DISK-FULL-FIX.md)
 - [Modal endpoint template](docs/modal_app.py) — example, untested
 
 ## Tests

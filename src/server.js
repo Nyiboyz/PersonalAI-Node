@@ -1,6 +1,6 @@
 "use strict";
 /**
- * PersonalAI Node v3.3 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration.
+ * PersonalAI Node v3.4 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry.
  * More than a chatbot: chat + personas/memory/knowledge/images/tasks/
  * reminders/prompts, unified tools framework with approvals, custom
  * webhook + sandboxed JS tools, MCP connectors, Playwright browser tools,
@@ -15,7 +15,7 @@ const crypto = require("node:crypto");
 const { execFile, spawn } = require("node:child_process");
 const vm = require("node:vm");
 
-const VERSION = "3.3.0";
+const VERSION = "3.4.0";
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");
 const OLLAMA_URL = (process.env.OLLAMA_URL || "http://ollama:11434").replace(/\/$/, "");
 const PORT = Number(process.env.PORT || 8787);
@@ -599,6 +599,64 @@ async function mcpCall(connector, method, params) {
   throw new Error("Connector transport must be http or stdio.");
 }
 
+
+// ---------- plugin registry (plugins/*/plugin.json) ----------
+// Drop-in extensibility: each folder under PLUGINS_DIR with a plugin.json
+// manifest declares tools (webhook | js | mcp) and/or MCP connectors.
+// See docs/PLUGINS.md + plugins/plugin.schema.json. Plugin tools appear in
+// the unified registry (Tools page) with the same auto/ask/never approval
+// policies as builtin/custom/MCP tools; default policy is "ask".
+// A broken manifest is skipped with a warning — it never blocks startup.
+const PLUGINS_DIR = process.env.PLUGINS_DIR || path.join(__dirname, "..", "plugins");
+const PLUGIN_ID_RE = /^[a-z][a-z0-9-]{1,40}$/;
+function validatePluginManifest(manifest, folder) {
+  const errors = [];
+  if (!manifest || typeof manifest !== "object") return ["manifest is not a JSON object"];
+  if (!PLUGIN_ID_RE.test(manifest.id || "")) errors.push("id must be a slug (a-z, 0-9, dashes)");
+  if (!manifest.name) errors.push("name required");
+  for (const tool of manifest.tools || []) {
+    if (!PLUGIN_ID_RE.test(tool.id || "")) errors.push(`tool id "${tool.id}" must be a slug`);
+    if (!["webhook", "js", "mcp"].includes(tool.kind)) errors.push(`tool ${tool.id}: kind must be webhook|js|mcp`);
+    if (tool.kind === "webhook" && !tool.url) errors.push(`tool ${tool.id}: webhook needs url`);
+    if (tool.kind === "js" && !tool.code) errors.push(`tool ${tool.id}: js needs code`);
+    if (tool.kind === "mcp" && !(tool.connector?.url || tool.connector?.command)) errors.push(`tool ${tool.id}: mcp needs connector.url or connector.command`);
+    if (tool.policy && !["auto", "ask", "never"].includes(tool.policy)) errors.push(`tool ${tool.id}: policy must be auto|ask|never`);
+  }
+  for (const c of manifest.connectors || []) {
+    if (!c.name || !["http", "stdio"].includes(c.transport)) errors.push(`connector "${c.name}": name + transport http|stdio required`);
+  }
+  return errors;
+}
+function loadPlugins(dir = PLUGINS_DIR) {
+  const plugins = [], errors = [];
+  let entries = [];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return { plugins, errors }; }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const file = path.join(dir, entry.name, "plugin.json");
+    if (!fs.existsSync(file)) continue;
+    try {
+      const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+      const problems = validatePluginManifest(manifest, entry.name);
+      if (problems.length) { errors.push({ folder: entry.name, problems }); continue; }
+      plugins.push({ ...manifest, folder: entry.name });
+    } catch (e) { errors.push({ folder: entry.name, problems: [`invalid JSON: ${e.message}`] }); }
+  }
+  return { plugins, errors };
+}
+const PLUGIN_LOAD = loadPlugins();
+const PLUGINS = PLUGIN_LOAD.plugins;
+for (const e of PLUGIN_LOAD.errors) console.warn(`[personalai] plugin skipped (${e.folder}): ${e.problems.join("; ")}`);
+if (PLUGINS.length) console.log(`[personalai] plugins loaded: ${PLUGINS.map((p) => p.id).join(", ")}`);
+function pluginTools() {
+  return PLUGINS.flatMap((plugin) => (plugin.tools || []).map((tool) => ({
+    plugin, tool, id: `plugin:${plugin.id}:${tool.id}`
+  })));
+}
+function findPluginTool(toolId) {
+  return pluginTools().find((entry) => entry.id === toolId) || null;
+}
+
 // ---------- tools registry ----------
 const BUILTIN_TOOLS = [
   { id: "calculator", name: "Calculator", description: "Evaluate an arithmetic expression.", danger: "safe", params: { expression: "string" } },
@@ -621,7 +679,9 @@ const BUILTIN_TOOLS = [
 function toolSetting(id) {
   const builtin = BUILTIN_TOOLS.find((t) => t.id === id);
   const custom = db.customTools.find((t) => `custom:${t.id}` === id);
-  const fallbackPolicy = builtin ? (builtin.danger === "ask" ? "ask" : "auto") : "ask";
+  const pluginEntry = findPluginTool(id);
+  const fallbackPolicy = builtin ? (builtin.danger === "ask" ? "ask" : "auto")
+    : pluginEntry ? (pluginEntry.tool.policy || "ask") : "ask";
   return { enabled: true, policy: fallbackPolicy, ...(db.toolSettings[id] || {}) };
 }
 function allTools() {
@@ -634,7 +694,13 @@ function allTools() {
     id: `mcp:${c.id}:${t.name}`, name: `${c.name}: ${t.name}`, description: t.description || "", kind: "mcp",
     danger: "ask", params: t.inputSchema?.properties || {}, ...toolSetting(`mcp:${c.id}:${t.name}`)
   })));
-  return [...builtin, ...custom, ...mcp];
+  const plugin = pluginTools().map(({ plugin: p, tool, id }) => ({
+    id, name: `${p.name}: ${tool.name || tool.id}`, description: tool.description || "",
+    kind: `plugin-${tool.kind}`, danger: tool.policy === "auto" ? "safe" : "ask",
+    params: tool.params || {}, ...toolSetting(id),
+    enabled: tool.enabled !== false && toolSetting(id).enabled
+  }));
+  return [...builtin, ...custom, ...mcp, ...plugin];
 }
 async function executeTool(user, toolId, args = {}) {
   const setting = toolSetting(toolId);
@@ -681,6 +747,19 @@ async function executeTool(user, toolId, args = {}) {
       if (toolId.startsWith("custom:")) {
         const tool = db.customTools.find((t) => t.id === toolId.slice(7));
         if (!tool || tool.enabled === false) throw new Error("Custom tool not found or disabled.");
+        const result = await runCustomTool(user, tool, args); saveDb(); return result;
+      }
+      if (toolId.startsWith("plugin:")) {
+        const entry = findPluginTool(toolId);
+        if (!entry || entry.tool.enabled === false) throw new Error("Plugin tool not found or disabled.");
+        const { tool } = entry;
+        if (tool.kind === "mcp") {
+          const connector = { id: `plugin-${entry.plugin.id}`, name: entry.plugin.name,
+            transport: tool.connector.transport || (tool.connector.command ? "stdio" : "http"),
+            url: tool.connector.url || "", command: tool.connector.command || "", headers: tool.connector.headers || {} };
+          const result = await mcpCall(connector, "tools/call", { name: tool.mcpTool || tool.id, arguments: args });
+          saveDb(); return result;
+        }
         const result = await runCustomTool(user, tool, args); saveDb(); return result;
       }
       if (toolId.startsWith("mcp:")) {
@@ -2067,6 +2146,15 @@ async function handle(req, res) {
     }
     // tools framework
     if (route === "GET /api/tools") { if (!requireAuth()) return; return send(res, 200, { tools: allTools() }); }
+    if (route === "GET /api/plugins") {
+      if (!requireAuth()) return;
+      return send(res, 200, {
+        plugins: PLUGINS.map((p) => ({ id: p.id, name: p.name, version: p.version || "", description: p.description || "",
+          tools: (p.tools || []).map((t) => `plugin:${p.id}:${t.id}`),
+          connectors: (p.connectors || []).map((c) => c.name) })),
+        errors: PLUGIN_LOAD.errors, pluginsDir: PLUGINS_DIR
+      });
+    }
     if (route === "PUT /api/tools/settings") {
       if (!requireAdmin()) return;
       const { toolId, enabled, policy } = await readBody(req);
@@ -2119,7 +2207,8 @@ async function handle(req, res) {
     if (parts[1] === "connectors") {
       if (!requireAuth()) return;
       if (req.method === "GET" && !parts[2])
-        return send(res, 200, { items: db.connectors, starters: CONNECTOR_STARTERS });
+        return send(res, 200, { items: db.connectors, starters: [...CONNECTOR_STARTERS,
+          ...PLUGINS.flatMap((p) => (p.connectors || []).map((c) => ({ ...c, note: `From plugin ${p.id}. ${c.note || ""}` })))] });
       if (req.method === "POST" && parts[2] === "import-manifest") {
         if (!requireAdmin()) return;
         const { manifest } = await readBody(req);
@@ -2352,5 +2441,8 @@ module.exports = {
   _selectModelForJob: selectModelForJob, _evaluateJobForNode: evaluateJobForNode,
   _bestLocalModel: bestLocalModel, _modelSizeB: modelSizeB,
   _invalidateDeclarationCache: () => { declarationCache.at = 0; },
-  _bridgeIdleMinutes: bridgeIdleMinutes
+  _bridgeIdleMinutes: bridgeIdleMinutes,
+  _plugins: () => PLUGINS, _pluginErrors: () => PLUGIN_LOAD.errors,
+  _loadPlugins: loadPlugins, _validatePluginManifest: validatePluginManifest,
+  _allTools: allTools, _executeTool: executeTool
 };

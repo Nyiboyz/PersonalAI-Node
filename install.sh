@@ -7,8 +7,12 @@
 #   PAI_MODELS="qwen3:4b,nomic-embed-text" PAI_REPO PAI_BRANCH PAI_DIR
 #   PAI_RELEASE_ZIP_URL TWINGATE_NETWORK TWINGATE_ACCESS_TOKEN
 #   TWINGATE_REFRESH_TOKEN TS_AUTHKEY TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID
+#   PAI_BROWSER=auto|1|0 (auto=SLIM ALWAYS; 1=opt-in browser service,
+#     bundled Chromium only with PAI_BUNDLED_BROWSER=1)
+#   PAI_DOCKER_FREE_GB / PAI_DOCKER_ROOT (test overrides for disk checks)
+#   PAI_PRUNE_CACHE=1 prune build cache before build without asking
 set -uo pipefail
-VERSION="3.3.1-public-repo"
+VERSION="3.4.0-slim-default-plugins"
 REPO="${PAI_REPO:-https://github.com/Nyiboyz/PersonalAI-Node.git}"
 BRANCH="${PAI_BRANCH:-main}"
 INSTALL_DIR="${PAI_DIR:-$HOME/personalai-node}"
@@ -86,6 +90,45 @@ ask_yes(){ # $1 prompt $2 default y/n -> returns 0 yes
   v="${v:-$2}"; case "$v" in y|Y|yes|YES) return 0;; *) return 1;; esac; }
 slugify(){ echo "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g;s/--*/-/g;s/^-//;s/-$//'; }
 
+
+# ---------- disk diagnostics (Docker partition, not just $HOME) ----------
+# Root cause of "no space left" on 60GB+ machines: Docker's data-root
+# (/var/lib/docker or /var/lib/containerd) sits on a small root partition
+# while the big space is on /data or /home. Always check THAT partition.
+DOCKER_ROOT=""; DOCKER_FREE_GB=-1; DOCKER_INODE_PCT=-1
+free_gb_of(){ df -Pk "$1" 2>/dev/null | awk 'NR==2{printf "%d",$4/1048576}'; }
+disk_report(){
+  say "💾 Disk layout (df -h):"; df -h 2>/dev/null | sed 's/^/   /'
+  say "💾 Inodes (df -i):"; df -i 2>/dev/null | sed 's/^/   /'
+}
+docker_disk_check(){
+  DOCKER_ROOT="${PAI_DOCKER_ROOT:-}"
+  if [ -z "$DOCKER_ROOT" ] && have docker; then
+    DOCKER_ROOT="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"; fi
+  [ -z "$DOCKER_ROOT" ] && DOCKER_ROOT="/var/lib/docker"
+  if [ -n "${PAI_DOCKER_FREE_GB:-}" ]; then DOCKER_FREE_GB="$PAI_DOCKER_FREE_GB"
+  elif [ -d "$DOCKER_ROOT" ]; then DOCKER_FREE_GB="$(free_gb_of "$DOCKER_ROOT")"
+  else DOCKER_FREE_GB="$(free_gb_of /)"; fi
+  DOCKER_INODE_PCT=$(df -Pi "$DOCKER_ROOT" 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print $5}')
+  [ -z "$DOCKER_INODE_PCT" ] && DOCKER_INODE_PCT=$(df -Pi / 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print $5}')
+  [ -z "$DOCKER_INODE_PCT" ] && DOCKER_INODE_PCT=-1
+  say "🐳 Docker root: $DOCKER_ROOT — free on that partition: ${DOCKER_FREE_GB}GB, inodes used: ${DOCKER_INODE_PCT}%"
+  if [ "$DOCKER_INODE_PCT" -ge 90 ] 2>/dev/null; then
+    warn "Inodes ${DOCKER_INODE_PCT}% used on Docker partition — builds can fail 'no space' with GB free. Prune build cache: docker builder prune -af"
+  fi
+  if [ "$DOCKER_FREE_GB" -ge 0 ] && [ "$DOCKER_FREE_GB" -lt 15 ]; then
+    warn "Docker partition has only ${DOCKER_FREE_GB}GB free (<15GB) — this is the usual 'no space left' cause even on 60GB+ disks."
+    say "   Fix options:"
+    say "   1) Free cache/images:  docker builder prune -af && docker image prune -af   (keeps volumes/models)"
+    say "   2) Move Docker data-root to the big partition (docs/DISK-FULL-FIX.md):"
+    say "        sudo systemctl stop docker; sudo mkdir -p /data/docker"
+    say "        sudo rsync -aP /var/lib/docker/ /data/docker/"
+    say "        # set \"data-root\": \"/data/docker\" in /etc/docker/daemon.json (merge existing keys)"
+    say "        sudo systemctl start docker; docker info | grep -i 'docker root'"
+    say "   Slim build (default) needs far less and will be used either way."
+  fi
+}
+
 # ---------- preflight ----------
 OS_ID="unknown"; OS_FAMILY="unknown"; ARCH="$(uname -m)"; RAM_GB=0; DISK_GB=0; CPUS=1
 preflight(){
@@ -95,10 +138,14 @@ preflight(){
   RAM_GB=$(awk '/MemTotal/{printf "%d",$2/1048576}' /proc/meminfo 2>/dev/null || echo 0)
   DISK_GB=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2{printf "%d",$4/1048576}')
   CPUS=$(nproc 2>/dev/null || echo 1)
-  say "🖥️  OS=$OS_ID ($OS_FAMILY) arch=$ARCH CPU=${CPUS} RAM=${RAM_GB}GB free-disk=${DISK_GB}GB"
+  say "🖥️  OS=$OS_ID ($OS_FAMILY) arch=$ARCH CPU=${CPUS} RAM=${RAM_GB}GB free-disk(home)=${DISK_GB}GB"
+  disk_report; docker_disk_check
   [ "$OS_FAMILY" = unknown ] && warn "Untested distro — Docker install may need manual steps (docs.docker.com)."
   [ "$RAM_GB" -lt 4 ] && warn "RAM <4GB: use cloud models only, or qwen3:1.7b."
   [ "$DISK_GB" -lt 15 ] && warn "Free disk <15GB: models + Docker images may not fit."
+  if [ "$DISK_GB" -lt 6 ] && [ "$DRY_RUN" != 1 ] && [ "${PAI_FORCE:-0}" != 1 ]; then
+    die "Only ${DISK_GB}GB free disk — not enough for Docker + Ollama + a model. Free space first: df -h ; docker system prune -af ; then re-run (or PAI_FORCE=1 to override)."
+  fi
   [ "$(id -u)" -ne 0 ] && ! have sudo && die "Need root or sudo to install Docker."
   case "$ARCH" in aarch64|arm64) say "   ARM detected (Oracle Ampere OK — Ollama + app support ARM).";; esac
 }
@@ -156,6 +203,64 @@ fetch_code(){
   say "📁 Node folder: $INSTALL_DIR"
 }
 
+# ---------- build mode: slim vs full (Playwright) ----------
+# Full image = Playwright/Chromium base (~2GB+ extracted, big build cache).
+# On a 20GiB InstaBox that build dies with "no space left on device"
+# (hit live 2026-12-16), so auto-select slim there / on small disks/RAM.
+PAI_BASE_IMAGE=""; PAI_INSTALL_BROWSER=""; BUILD_MODE=""; MODEL_TOTAL_GB=0
+set_slim(){ BUILD_MODE="slim (no bundled Chromium)"
+  PAI_BASE_IMAGE="node:22-bookworm-slim"; PAI_INSTALL_BROWSER=0; }
+set_full(){ BUILD_MODE="full (Playwright/Chromium browser tools)"
+  PAI_BASE_IMAGE="mcr.microsoft.com/playwright:v1.49.0-noble"; PAI_INSTALL_BROWSER=1; }
+BROWSER_PROFILE=0
+choose_build_mode(){
+  # SLIM IS THE DEFAULT FOR EVERY INSTALL (even 60GB+): the Docker
+  # partition can still be small, and Chromium must never block the app.
+  # Browser tools = separate optional "browser" compose profile service.
+  # Bundled Chromium in the app image only if PAI_BUNDLED_BROWSER=1.
+  if [ "${PAI_BUNDLED_BROWSER:-0}" = 1 ]; then
+    set_full; BROWSER_PROFILE=0
+    [ "$DOCKER_FREE_GB" -ge 0 ] && [ "$DOCKER_FREE_GB" -lt 25 ] && \
+      warn "Bundled Chromium forced with only ${DOCKER_FREE_GB}GB free on Docker partition — build may fail 'no space left'. Slim + browser profile is recommended."
+    say "🧱 Build: $BUILD_MODE (PAI_BUNDLED_BROWSER=1, opt-in)"; return
+  fi
+  set_slim
+  case "${PAI_BROWSER:-auto}" in
+    1) BROWSER_PROFILE=1;;
+    0) BROWSER_PROFILE=0;;
+    *) # auto: ask only when Docker partition clearly has room
+       if [ "$NONINTERACTIVE" != 1 ] && [ "$DOCKER_FREE_GB" -ge 25 ] && [ "$NODE_KIND" != instabox ]; then
+         ask_yes "Add browser/screenshot tools as separate service (extra ~2GB image, main app unaffected)?" n \
+           && BROWSER_PROFILE=1 || BROWSER_PROFILE=0
+       else BROWSER_PROFILE=0; fi;;
+  esac
+  if [ "$BROWSER_PROFILE" = 1 ]; then
+    [ "$DOCKER_FREE_GB" -ge 0 ] && [ "$DOCKER_FREE_GB" -lt 15 ] && \
+      warn "Browser service image may not fit Docker partition (${DOCKER_FREE_GB}GB free) — main app will still install; start browser later after freeing/moving Docker data-root."
+    say "🧱 Build: $BUILD_MODE + separate browser profile service (BROWSER_WS_ENDPOINT=ws://browser:3000/)"
+  else
+    say "🧱 Build: $BUILD_MODE — default for all installs (kind=$NODE_KIND, docker-free=${DOCKER_FREE_GB}GB, RAM=${RAM_GB}GB)."
+    say "   Browser jobs later: docker compose --profile browser up -d + BROWSER_WS_ENDPOINT=ws://browser:3000/ (docs/DISK-FULL-FIX.md)."
+  fi
+}
+check_disk_for_build(){
+  # Rough need: Ollama image ~3GB + app image (slim ~0.3 / full ~2.5 incl.
+  # build cache) + chosen models + 2GB headroom.
+  local app_gb=1; [ "$PAI_INSTALL_BROWSER" = 1 ] && app_gb=5
+  local need; need=$(awk "BEGIN{printf \"%d\", 3+$app_gb+$MODEL_TOTAL_GB+2+0.99}")
+  local avail="$DISK_GB"
+  [ "$DOCKER_FREE_GB" -ge 0 ] && [ "$DOCKER_FREE_GB" -lt "$avail" ] && avail="$DOCKER_FREE_GB"
+  say "💾 Disk check: need ~${need}GB (Docker/Ollama/app/models/headroom), free home=${DISK_GB}GB docker-partition=${DOCKER_FREE_GB}GB."
+  if [ "$avail" -lt "$need" ]; then
+    warn "Not enough free disk for this selection."
+    say "   Recover space:  df -h; df -i; docker system df"
+    say "                   docker builder prune -af && docker image prune -af  # keeps volumes/models"
+    say "   Or move Docker data-root to /data/docker (docs/DISK-FULL-FIX.md), fewer/smaller models, slim is already default."
+    [ "$DRY_RUN" != 1 ] && [ "${PAI_FORCE:-0}" != 1 ] && \
+      die "Stopping before the build fills the disk. Free space, then re-run (PAI_FORCE=1 overrides)."
+  fi
+}
+
 # ---------- wizard ----------
 NODE_ID=""; NODE_NAME=""; NODE_KIND=""; WORKER_URL=""; PAIRING=""; ACCESS=""; IDLE=""
 CHOSEN_MODELS=""; HF_GGUF_URL=""; HF_MODEL_NAME=""
@@ -187,7 +292,9 @@ wizard(){
   TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"; TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
   if [ "$NONINTERACTIVE" != 1 ] && ask_yes "Configure Telegram delivery now (optional)?" n; then
     ask_secret TELEGRAM_BOT_TOKEN "Telegram bot token"; ask TELEGRAM_CHAT_ID "Telegram chat ID" ""; fi
+  choose_build_mode
   choose_models
+  check_disk_for_build
 }
 choose_models(){
   local rec; rec="$(recommend_for_ram "$RAM_GB")"
@@ -210,12 +317,13 @@ choose_models(){
         esac; done
       CHOSEN_MODELS="${CHOSEN_MODELS#,}"; fi; fi
   # efficiency / fit warnings
-  local total=0 m ram
+  local total=0 m ram; MODEL_TOTAL_GB=0
   IFS=',' read -ra ms <<<"$CHOSEN_MODELS"
   for m in "${ms[@]}"; do [ -z "$m" ] && continue
     ram="$(model_field "$m" 3)"; [ "$ram" != "?" ] && [ "$ram" -gt "$RAM_GB" ] && \
       warn "$m wants ~${ram}GB RAM, you have ${RAM_GB}GB — will be slow/swap or fail."
     local sz; sz="$(model_field "$m" 2)"; [ "$sz" != "?" ] && total=$(awk "BEGIN{print $total+$sz}"); done
+  MODEL_TOTAL_GB="$total"
   say "   Chosen: ${CHOSEN_MODELS:-none (cloud only)}  (~${total}GB download, free disk ${DISK_GB}GB)"
   [ "$(awk "BEGIN{print ($total>$DISK_GB-8)}")" = 1 ] && warn "Models may exceed free disk — reduce selection."
 }
@@ -223,7 +331,7 @@ choose_models(){
 # ---------- .env + compose override ----------
 write_env(){
   local env="$INSTALL_DIR/.env"
-  if [ "$DRY_RUN" = 1 ]; then say "[dry-run] write $env (chmod 600, secrets hidden) + docker-compose.override.yml access=$ACCESS"; return; fi
+  if [ "$DRY_RUN" = 1 ]; then say "[dry-run] write $env (chmod 600, secrets hidden, PAI_BASE_IMAGE=$PAI_BASE_IMAGE PAI_INSTALL_BROWSER=$PAI_INSTALL_BROWSER) + docker-compose.override.yml access=$ACCESS"; return; fi
   [ -f "$env" ] && cp "$env" "$env.bak.$(date +%Y%m%d%H%M%S)"
   umask 077
   cat > "$env" <<EOF
@@ -240,6 +348,9 @@ TWINGATE_REFRESH_TOKEN=${TWINGATE_REFRESH_TOKEN:-}
 TS_AUTHKEY=${TS_AUTHKEY:-}
 TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
 TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+PAI_BASE_IMAGE=$PAI_BASE_IMAGE
+PAI_INSTALL_BROWSER=$PAI_INSTALL_BROWSER
+BROWSER_WS_ENDPOINT=$([ "$BROWSER_PROFILE" = 1 ] && echo "ws://browser:3000/" || echo "")
 EOF
   chmod 600 "$env"
   local ov="$INSTALL_DIR/docker-compose.override.yml"
@@ -259,11 +370,41 @@ EOF
 compose(){ (cd "$INSTALL_DIR" && docker compose "$@"); }
 start_stack(){
   local profiles=""
-  [ "$ACCESS" = twingate ] && profiles="--profile twingate"
-  [ "$ACCESS" = tailscale ] && profiles="--profile tailscale"
-  say "🚀 Building + starting stack (first build downloads Chromium, be patient)…"
-  if [ "$DRY_RUN" = 1 ]; then say "[dry-run] docker compose $profiles up -d --build"; return; fi
-  compose $profiles up -d --build || die "Stack failed — check: cd $INSTALL_DIR && docker compose logs"
+  [ "$ACCESS" = twingate ] && profiles="$profiles --profile twingate"
+  [ "$ACCESS" = tailscale ] && profiles="$profiles --profile tailscale"
+  [ "${BROWSER_PROFILE:-0}" = 1 ] && profiles="$profiles --profile browser"
+  say "🚀 Building + starting stack — $BUILD_MODE…"
+  say "💾 Before build: docker-partition free=${DOCKER_FREE_GB}GB ($DOCKER_ROOT)"
+  if [ "$DRY_RUN" = 1 ]; then
+    say "[dry-run] docker builder prune -af (offered; PAI_PRUNE_CACHE=1 auto)"
+    say "[dry-run] docker compose $profiles pull --ignore-buildable || true"
+    say "[dry-run] BUILDKIT_PROGRESS=plain docker compose $profiles up -d --build --pull=false  # BASE_IMAGE=$PAI_BASE_IMAGE INSTALL_BROWSER=$PAI_INSTALL_BROWSER"
+    say "[dry-run] on 'no space left': auto-retry slim (node:22-bookworm-slim, INSTALL_BROWSER=0, no browser profile)"
+    return; fi
+  if [ "${PAI_PRUNE_CACHE:-0}" = 1 ] || { [ "$NONINTERACTIVE" != 1 ] && ask_yes "Prune Docker build cache before building (frees space, keeps volumes/models)?" y; }; then
+    docker builder prune -af >/dev/null 2>&1 || true; say "🧹 Build cache pruned."
+    docker_disk_check
+  fi
+  compose $profiles pull --ignore-buildable >/dev/null 2>&1 || true
+  local log; log="$(mktemp)"
+  if BUILDKIT_PROGRESS=plain compose $profiles up -d --build --pull=false 2>&1 | tee "$log"; then
+    rm -f "$log"
+  elif grep -qiE 'no space left|not enough space|disk quota' "$log"; then
+    warn "Build hit 'no space left' — auto-retrying SLIM (no Chromium, no browser profile)…"
+    docker builder prune -af >/dev/null 2>&1 || true
+    set_slim; BROWSER_PROFILE=0
+    if [ -f "$INSTALL_DIR/.env" ]; then
+      sed -i 's|^PAI_BASE_IMAGE=.*|PAI_BASE_IMAGE=node:22-bookworm-slim|; s|^PAI_INSTALL_BROWSER=.*|PAI_INSTALL_BROWSER=0|; s|^BROWSER_WS_ENDPOINT=.*|BROWSER_WS_ENDPOINT=|' "$INSTALL_DIR/.env" || true
+    fi
+    profiles=""; [ "$ACCESS" = twingate ] && profiles="--profile twingate"
+    [ "$ACCESS" = tailscale ] && profiles="--profile tailscale"
+    BUILDKIT_PROGRESS=plain compose $profiles up -d --build --pull=false \
+      || { rm -f "$log"; disk_report; docker_disk_check; die "Slim retry also failed — see docs/DISK-FULL-FIX.md (move Docker data-root to /data/docker), then re-run ./install.sh"; }
+    rm -f "$log"; say "✅ Slim retry succeeded. Add browser later: docker compose --profile browser up -d"
+  else
+    rm -f "$log"; die "Stack failed — check: cd $INSTALL_DIR && docker compose logs ; disk: df -h; df -i; docker system df (docs/DISK-FULL-FIX.md)"
+  fi
+  docker_disk_check; say "💾 After build: docker-partition free=${DOCKER_FREE_GB}GB"
   say "⏳ Waiting health…"; local i
   for i in $(seq 1 60); do curl -fsS http://127.0.0.1:8787/health >/dev/null 2>&1 && { say "✅ App healthy."; return; }; sleep 5; done
   warn "Health not confirmed in 5 min — check docker compose logs app"
@@ -299,7 +440,7 @@ summary(){
     tailscale) say "   Web UI: http://personalai-node:8787 (tailnet)";;
     *) say "   Web UI: http://127.0.0.1:8787 (on this machine)";;
   esac
-  say "   Models: ${CHOSEN_MODELS:-cloud only} | Idle stop: ${IDLE} min | Folder: $INSTALL_DIR"
+  say "   Models: ${CHOSEN_MODELS:-cloud only} | Build: $BUILD_MODE | Idle stop: ${IDLE} min | Folder: $INSTALL_DIR"
   say "   Next: open UI → create owner → add cloud key (optional) → Worker Fleet check."
   [ "$NODE_KIND" = instabox ] && say "   InstaBox: take a SNAPSHOT now so model+setup survive; machine auto-pauses idle (legit)."
   say "   Update:  cd $INSTALL_DIR && ./install.sh --update"
@@ -320,6 +461,19 @@ main(){
   if [ "$ACTION" = update ] && [ -f "$INSTALL_DIR/.env" ]; then
     say "🔄 Update mode: keeping .env/data, rebuilding…"
     ACCESS="${PAI_ACCESS:-localhost}"; CHOSEN_MODELS="${PAI_MODELS:-}"
+    NODE_KIND="$(grep -E '^NODE_KIND=' "$INSTALL_DIR/.env" | cut -d= -f2-)"
+    PAI_BASE_IMAGE="$(grep -E '^PAI_BASE_IMAGE=' "$INSTALL_DIR/.env" | cut -d= -f2-)"
+    PAI_INSTALL_BROWSER="$(grep -E '^PAI_INSTALL_BROWSER=' "$INSTALL_DIR/.env" | cut -d= -f2-)"
+    if [ -z "$PAI_BASE_IMAGE" ] || [ -z "$PAI_INSTALL_BROWSER" ]; then
+      choose_build_mode
+      printf 'PAI_BASE_IMAGE=%s\nPAI_INSTALL_BROWSER=%s\n' "$PAI_BASE_IMAGE" "$PAI_INSTALL_BROWSER" >> "$INSTALL_DIR/.env"
+      say "   Added build settings to .env (was missing — old installs defaulted to the big Playwright image)."
+    else
+      [ "$PAI_INSTALL_BROWSER" = 1 ] && BUILD_MODE="full (Playwright/Chromium browser tools)" || BUILD_MODE="slim (no bundled Chromium)"
+      say "🧱 Build: $BUILD_MODE (from .env)"
+    fi
+    check_disk_for_build
+    grep -q '^BROWSER_WS_ENDPOINT=ws://browser' "$INSTALL_DIR/.env" && BROWSER_PROFILE=1
     grep -q '^TWINGATE_NETWORK=.\+' "$INSTALL_DIR/.env" && ACCESS=twingate
     start_stack; run docker image prune -f >/dev/null 2>&1 || true
     say "✅ Updated. Data volumes preserved."; return; fi

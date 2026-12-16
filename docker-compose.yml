@@ -1,10 +1,18 @@
-# PersonalAI Node v3.3 — full VM/VPS edition + Worker wake bridge + fleet identity.
+# PersonalAI Node v3.4 (slim default; browser = optional profile) — full VM/VPS edition + Worker wake bridge + fleet identity.
 # Security defaults: app only on 127.0.0.1, Ollama NO published port.
 # Remote access via Twingate (recommended; Tailscale blocked in Myanmar) — never port-forward 8787.
 services:
   app:
     container_name: personalai-app
-    build: .
+    build:
+      context: .
+      args:
+        # From .env (installer writes these). Slim (InstaBox/small disk):
+        #   PAI_BASE_IMAGE=node:22-bookworm-slim, PAI_INSTALL_BROWSER=0
+        # Full (browser tools, needs ~40GB+ disk):
+        #   PAI_BASE_IMAGE=mcr.microsoft.com/playwright:v1.49.0-noble, PAI_INSTALL_BROWSER=1
+        BASE_IMAGE: "${PAI_BASE_IMAGE:-node:22-bookworm-slim}"
+        INSTALL_BROWSER: "${PAI_INSTALL_BROWSER:-0}"
     restart: unless-stopped
     environment:
       NODE_SECRET: "${NODE_SECRET:-}"
@@ -37,6 +45,8 @@ services:
       - "127.0.0.1:${APP_PORT:-8787}:8787"
     volumes:
       - app-data:/data
+      # Drop-in plugins (see docs/PLUGINS.md). Read-only; restart app to load.
+      - ./plugins:/app/plugins:ro
     depends_on:
       - ollama
     # Browser + sandbox need headroom; adjust to your VM.
@@ -113,6 +123,22 @@ services:
     restart: unless-stopped
     sysctls:
       net.ipv4.ping_group_range: "0 2147483647"
+
+  # Optional browser tools — SEPARATE service/profile so the big Chromium
+  # image can never block/fill the main app build. Start only if needed:
+  #   docker compose --profile browser up -d
+  # and set BROWSER_WS_ENDPOINT=ws://browser:3000/ in .env (installer does
+  # this when you choose browser tools). Needs several GB on the DOCKER
+  # partition — see docs/DISK-FULL-FIX.md.
+  browser:
+    image: mcr.microsoft.com/playwright:v1.49.0-noble
+    container_name: personalai-browser
+    profiles: ["browser"]
+    restart: unless-stopped
+    command: ["npx","-y","playwright@1.49.0","run-server","--port","3000","--host","0.0.0.0"]
+    # No published port: only the app container can reach it.
+    mem_limit: 2g
+    cpus: 1.0
 
 volumes:
   app-data:
