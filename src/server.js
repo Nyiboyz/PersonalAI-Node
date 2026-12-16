@@ -1,6 +1,6 @@
 "use strict";
 /**
- * PersonalAI Node v3.6 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
+ * PersonalAI Node v3.6.1 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
  * + tools/connectors declaration, per-job allowedTools/toolPolicies with Worker approvals, tool_test jobs.
  * More than a chatbot: chat + personas/memory/knowledge/images/tasks/
  * reminders/prompts, unified tools framework with approvals, custom
@@ -16,9 +16,13 @@ const crypto = require("node:crypto");
 const { execFile, spawn } = require("node:child_process");
 const vm = require("node:vm");
 
-const VERSION = "3.6.0";
+const VERSION = "3.6.1";
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");
 const OLLAMA_URL = (process.env.OLLAMA_URL || "http://ollama:11434").replace(/\/$/, "");
+const OLLAMA_TIMEOUT_MS = Math.max(30000, Number(process.env.OLLAMA_TIMEOUT_MS || 600000));
+const OLLAMA_NUM_PREDICT = Math.max(64, Number(process.env.OLLAMA_NUM_PREDICT || 1024));
+const OLLAMA_NUM_CTX = Math.max(1024, Number(process.env.OLLAMA_NUM_CTX || 4096));
+const OLLAMA_THINK = process.env.OLLAMA_THINK === "true";
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "0.0.0.0";
 
@@ -929,11 +933,19 @@ async function resolveTarget(target) {
 async function callModel(target, messages, tools) {
   if (target.startsWith("local:")) {
     const model = target.slice(6);
-    const response = await fetch(`${OLLAMA_URL}/api/chat`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model, messages, stream: false, ...(tools?.length ? { tools: tools.map(({ _realId, ...t }) => t) } : {}) }),
-      signal: AbortSignal.timeout(10 * 60 * 1000)
-    });
+    let response;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        response = await fetch(`${OLLAMA_URL}/api/chat`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model, messages, stream: false, think: OLLAMA_THINK, options: { num_predict: OLLAMA_NUM_PREDICT, num_ctx: OLLAMA_NUM_CTX }, ...(tools?.length ? { tools: tools.map(({ _realId, ...t }) => t) } : {}) }),
+          signal: AbortSignal.timeout(OLLAMA_TIMEOUT_MS)
+        });
+        break;
+      } catch (e) {
+        if (attempt === 1) throw new Error(`Local model ${model} did not answer within ${Math.round(OLLAMA_TIMEOUT_MS/1000)}s or Ollama unreachable (${e.message}). Check: docker ps, ollama list, free -h. Raise OLLAMA_TIMEOUT_MS or use a smaller model.`);
+      }
+    }
     if (!response.ok) throw new Error(`Local model error (${response.status}). Is the model installed and tool-capable?`);
     const data = await response.json();
     return { content: data.message?.content || "", toolCalls: data.message?.tool_calls || [], tokens: (data.prompt_eval_count || 0) + (data.eval_count || 0) };
@@ -1192,11 +1204,11 @@ function nodeCapabilities({ localModels = declarationCache.localModels, cloudPro
   const hasChatModel = localModels.some((name) => !isEmbeddingModel(name)) || cloudProviders.length > 0;
   const hasImageEngine = Boolean(db.settings.comfyUrl || process.env.COMFYUI_URL || cloudProviders.length);
   const available = {
-    chat: hasChatModel,
+    chat: hasChatModel || declarationCache.ollamaOnline,
     browser: browser && toolUsableForBridge("browser_open"),
     screenshot: browser && toolUsableForBridge("browser_screenshot"),
     code: toolUsableForBridge("sandbox_run"),
-    custom: db.customTools.some((t) => t.enabled !== false && toolUsableForBridge(`custom:${t.id}`)),
+    custom: true, // fleet custom jobs run via chat engine even before custom tools are defined
     image: hasImageEngine && toolUsableForBridge("image_generate")
   };
   return CAPABILITY_ORDER.filter((capability) => available[capability]);
@@ -1636,7 +1648,19 @@ function approvalRequesterForJob(context = {}) {
 
 // ----- job execution: reuse runChat / executeTool -----
 function bridgeOwner() {
-  return db.users.find((u) => u.role === "owner") || db.users.find((u) => u.role === "admin") || null;
+  const existing = db.users.find((u) => u.role === "owner") || db.users.find((u) => u.role === "admin");
+  if (existing) return existing;
+  // Fleet jobs are authenticated by NODE_PAIRING_SECRET. If first setup
+  // was never finished, create a locked system owner so jobs work;
+  // real owner setup later converts this account (same id/data).
+  const workspace = { id: uid(), name: "My Workspace", createdAt: now() };
+  const owner = { id: uid(), name: "Fleet System", email: "fleet-system@personalai.local", role: "owner", workspaceId: workspace.id, passwordHash: hashPassword(crypto.randomBytes(32).toString("hex")), system: true, createdAt: now() };
+  db.workspaces.push(workspace); db.users.push(owner);
+  for (const p of STARTER_PERSONAS) db.personas.push({ id: uid(), userId: owner.id, ...p, createdAt: now() });
+  audit(owner.email, "setup.system_owner_created", "bridge job before first setup");
+  saveDb();
+  console.warn("[personalai] WARNING: first setup not finished — created locked Fleet System owner so bridge jobs work. Open Node UI 127.0.0.1:8787 and finish owner setup.");
+  return owner;
 }
 function bridgePayloadText(payload) {
   if (typeof payload === "string") return payload;
@@ -1887,8 +1911,12 @@ async function bridgeLoop(cfg, runtime) {
         // Fleet double-check BEFORE executing: a job routed to another
         // node, or needing an undeclared capability/model, is handed
         // back (release, else failed/not-for-this-node), never run.
-        const declaration = await refreshDeclaration(cfg.identity, { maxAgeMs: cfg.declarationRefreshMs });
-        const verdict = evaluateJobForNode(job, declaration);
+        let declaration = await refreshDeclaration(cfg.identity, { maxAgeMs: cfg.declarationRefreshMs });
+        let verdict = evaluateJobForNode(job, declaration);
+        if (!verdict.ok && /capability|model/.test(verdict.detail || "")) {
+          declaration = await refreshDeclaration(cfg.identity, { force: true });
+          verdict = evaluateJobForNode(job, declaration);
+        }
         if (!verdict.ok) {
           bridge.jobsSkipped += 1;
           bridge.lastJob = { id: String(job.id), type: String(job.type || "chat"), status: "skipped-not-for-this-node", at: now() };
@@ -1905,6 +1933,8 @@ async function bridgeLoop(cfg, runtime) {
           bridge.lastJob = { id: String(job.id), type: String(job.type || "chat"), status: "running", at: now() };
           cfg.log(`[personalai] bridge claimed job ${job.id} (${bridge.lastJob.type}) as node ${cfg.identity.id}`);
           await bridgeHeartbeat(cfg, "busy");
+          const progressTimer = setInterval(() => { bridgeHeartbeat(cfg, "busy").catch(() => {}); }, 15000);
+          progressTimer.unref?.();
           try {
             const result = await cfg.executeJob(job, { identity: cfg.identity, declaration, verdict, cfg });
             bridge.jobsCompleted += 1;
@@ -1926,6 +1956,7 @@ async function bridgeLoop(cfg, runtime) {
               modelUsed: jobNeedsModel(job) ? verdict.selection.modelUsed : null
             });
           }
+          clearInterval(progressTimer);
           runtime.idleSince = Date.now();
           bridge.idleDeadlineAt = idleDeadlineIso(cfg, runtime.idleSince);
           await bridgeHeartbeat(cfg, "online");
@@ -2078,22 +2109,27 @@ async function handle(req, res) {
     if (route === "GET /api/status") {
       const state = await ollamaModels();
       return send(res, 200, {
-        version: VERSION, setupRequired: db.users.length === 0, aiName: db.settings.aiName,
+        version: VERSION, setupRequired: !db.users.some((u) => !u.system), aiName: db.settings.aiName,
         ollamaOnline: state.online, localModels: state.models.length,
         cloudProviders: db.providers.length, hasModel: state.models.length > 0 || db.providers.length > 0,
         bridge: { configured: bridgeStatus().configured, running: bridge.running, stoppedReason: bridge.stoppedReason }
       });
     }
     if (route === "POST /api/setup") {
-      if (db.users.length) return fail(res, 409, "ALREADY_SETUP", "Setup already completed. Sign in instead.");
+      if (db.users.some((u) => !u.system)) return fail(res, 409, "ALREADY_SETUP", "Setup already completed. Sign in instead.");
       const { name, email, password, workspaceName, aiName } = await readBody(req);
       if (!name || !email || !password || password.length < 10)
         return fail(res, 400, "VALIDATION", "Name, email and a password of at least 10 characters are required.");
-      const workspace = { id: uid(), name: workspaceName || "My Workspace", createdAt: now() };
-      const owner = { id: uid(), name, email: String(email).toLowerCase(), role: "owner", workspaceId: workspace.id, passwordHash: hashPassword(password), createdAt: now() };
-      db.workspaces.push(workspace); db.users.push(owner);
+      const systemOwner = db.users.find((u) => u.system);
+      const workspace = systemOwner ? (db.workspaces.find((w) => w.id === systemOwner.workspaceId) || { id: systemOwner.workspaceId, name: workspaceName || "My Workspace", createdAt: now() }) : { id: uid(), name: workspaceName || "My Workspace", createdAt: now() };
+      if (workspaceName) workspace.name = workspaceName;
+      const owner = systemOwner
+        ? Object.assign(systemOwner, { name, email: String(email).toLowerCase(), passwordHash: hashPassword(password), system: false })
+        : { id: uid(), name, email: String(email).toLowerCase(), role: "owner", workspaceId: workspace.id, passwordHash: hashPassword(password), createdAt: now() };
+      if (!db.workspaces.includes(workspace)) db.workspaces.push(workspace);
+      if (!systemOwner) db.users.push(owner);
       if (aiName) db.settings.aiName = String(aiName).slice(0, 40);
-      for (const p of STARTER_PERSONAS) db.personas.push({ id: uid(), userId: owner.id, ...p, createdAt: now() });
+      if (!db.personas.some((p) => p.userId === owner.id)) for (const p of STARTER_PERSONAS) db.personas.push({ id: uid(), userId: owner.id, ...p, createdAt: now() });
       for (const p of STARTER_PROMPTS) db.prompts.push({ id: uid(), userId: owner.id, ...p, pinned: false, createdAt: now() });
       audit(owner.email, "setup.owner_created", workspace.name);
       const token = createSession(owner.id); saveDb();
@@ -2675,7 +2711,7 @@ module.exports = {
   _loadPlugins: loadPlugins, _validatePluginManifest: validatePluginManifest,
   _allTools: allTools, _executeTool: executeTool,
   // v3.6 tools declaration / per-job policies / Worker approvals
-  _declaredTools: declaredTools, _declaredConnectors: declaredConnectors,
+  _declaredTools: declaredTools, _nodeCapabilities: nodeCapabilities, _bridgeOwner: bridgeOwner, _callModel: callModel, _declaredConnectors: declaredConnectors,
   _publicDeclaration: publicDeclaration,
   _effectiveToolPolicy: effectiveToolPolicy,
   _toolDefinitionsForModel: toolDefinitionsForModel,
