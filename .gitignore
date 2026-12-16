@@ -1,0 +1,30 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.bak
+*.bak.*
+
+# Runtime data and Docker volumes
+data/
+volumes/
+app-data/
+ollama-data/
+comfyui-data/
+tailscale-data/
+models/*.gguf
+
+# Logs and temporary files
+*.log
+logs/
+tmp/
+*.tmp
+*.tgz
+*.zip
+
+# Node / editor / OS
+node_modules/
+.npm/
+.DS_Store
+.idea/
+.vscode/
