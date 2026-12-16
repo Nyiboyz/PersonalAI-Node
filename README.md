@@ -202,4 +202,4 @@ Node VM isolated, and treat sandbox/custom-tool execution as powerful.
 
 ## License
 
-See [LICENSE](LICENSE).
+Copyright (c) 2026 Kyaw Nyi Nyi Maung. All rights reserved — see [LICENSE](LICENSE). This repo is public for installer access; no open-source licence is granted.
