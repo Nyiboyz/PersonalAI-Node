@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # PersonalAI Node — one-command installer (v3.3+)
 #   curl -fsSL https://raw.githubusercontent.com/Nyiboyz/PersonalAI-Node/main/install.sh | bash
-# Options: --dry-run --update --uninstall [--purge] --non-interactive --help
+# Options: --dry-run --update --uninstall [--purge] --non-interactive
+#   --no-pull (never git pull; same as PAI_NO_PULL=1) --self-test --help
 # Non-interactive env: PAI_NODE_ID PAI_NODE_NAME PAI_NODE_KIND PAI_WORKER_URL
 #   PAI_PAIRING_SECRET PAI_ACCESS(localhost|lan|twingate|tailscale)
 #   PAI_MODELS="qwen3:4b,nomic-embed-text" PAI_REPO PAI_BRANCH PAI_DIR
@@ -11,18 +12,25 @@
 #     bundled Chromium only with PAI_BUNDLED_BROWSER=1)
 #   PAI_DOCKER_FREE_GB / PAI_DOCKER_ROOT (test overrides for disk checks)
 #   PAI_PRUNE_CACHE=1 prune build cache before build without asking
+#   PAI_DATA_DIR=/path  app+model data dir (bind mounts; default: largest
+#     writable partition, e.g. /data — NEVER a named volume on the small
+#     Docker partition, which filled during model pull, live 2026-12-16)
+#   PAI_NO_PULL=1 never git pull (protects local edits, e.g. a sed fix,
+#     from being overwritten by an older GitHub copy)
 set -uo pipefail
-VERSION="3.4.0-slim-default-plugins"
+VERSION="3.5.0-bind-data"
 REPO="${PAI_REPO:-https://github.com/Nyiboyz/PersonalAI-Node.git}"
 BRANCH="${PAI_BRANCH:-main}"
 INSTALL_DIR="${PAI_DIR:-$HOME/personalai-node}"
-DRY_RUN=0; ACTION="install"; PURGE=0
+DRY_RUN=0; ACTION="install"; PURGE=0; SELF_TEST=0
+NO_PULL="${PAI_NO_PULL:-0}"
 NONINTERACTIVE="${PAI_NONINTERACTIVE:-0}"
 for a in "$@"; do case "$a" in
   --dry-run) DRY_RUN=1;; --update) ACTION="update";;
   --uninstall) ACTION="uninstall";; --purge) PURGE=1;;
+  --no-pull) NO_PULL=1;; --self-test) SELF_TEST=1;;
   --non-interactive|-y) NONINTERACTIVE=1;;
-  --help|-h) sed -n '2,10p' "$0" 2>/dev/null; exit 0;;
+  --help|-h) echo "PersonalAI Node installer $VERSION"; sed -n '2,12p' "$0" 2>/dev/null; exit 0;;
   *) echo "Unknown option: $a (try --help)"; exit 2;;
 esac; done
 [ ! -t 0 ] && [ "$NONINTERACTIVE" != "1" ] && [ -z "${PAI_MODELS:-}" ] && true # curl|bash: stdin is script; prompts use /dev/tty
@@ -32,6 +40,49 @@ die(){ printf '❌ %s\n' "$*" >&2; exit 1; }
 run(){ if [ "$DRY_RUN" = 1 ]; then say "[dry-run] $*"; else "$@"; fi; }
 have(){ command -v "$1" >/dev/null 2>&1; }
 SUDO=""; [ "$(id -u)" -ne 0 ] && have sudo && SUDO="sudo"
+
+# ---------- platform compatibility (every Docker/Compose version) ----------
+# NEVER pass a flag without probing for it first: e.g. `compose up
+# pull-policy flag is invalid on older Compose (hit live twice, 2026-12-16)
+# and `pull --ignore-buildable` / `--profile` don't exist everywhere.
+# Probe `--help` output; only use flags the installed version advertises.
+COMPOSE_VERSION="unknown"
+compose_version(){
+  have docker || { echo "not installed"; return; }
+  local v; v="$(docker compose version --short 2>/dev/null || true)"
+  [ -z "$v" ] && v="$(docker compose version 2>/dev/null | sed -n 's/.*[vV]\([0-9][0-9.]*\).*/\1/p' | head -1)"
+  echo "${v:-unknown}"; }
+compose_supports(){ # $1 subcommand $2 flag -> 0 if advertised in --help
+  have docker || return 1
+  docker compose "$1" --help 2>&1 | grep -q -- "$2"; }
+docker_supports(){ # $1... args whose --help to probe, last arg = flag
+  have docker || return 1
+  local flag="${!#}"; docker "${@:1:$#-1}" --help 2>&1 | grep -q -- "$flag"; }
+self_test(){
+  local fail=0
+  say "=== PersonalAI Node installer $VERSION — self-test ==="
+  say "bash: $BASH_VERSION"
+  [ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { warn "bash >= 4 required"; fail=1; }
+  for c in curl git df awk sed grep; do
+    if have "$c"; then say "✅ $c"; else warn "missing: $c (installer will try to install git/curl)"; fi; done
+  if have docker; then
+    say "✅ docker: $(docker --version 2>/dev/null)"
+    COMPOSE_VERSION="$(compose_version)"; say "✅ docker compose: $COMPOSE_VERSION"
+    docker info >/dev/null 2>&1 && say "✅ docker daemon reachable" \
+      || warn "docker daemon not reachable (start Docker / check permissions)"
+    local f
+    for f in "--profile" "--build" "-d"; do
+      compose_supports up "$f" && say "   compose up supports $f" || warn "   compose up lacks $f — installer will not use it"; done
+    compose_supports pull "--ignore-buildable" \
+      && say "   compose pull supports --ignore-buildable" \
+      || say "   compose pull lacks --ignore-buildable — installer will use plain pull"
+    docker_supports builder prune "-af" \
+      && say "   docker builder prune supported" \
+      || say "   docker builder prune unsupported — cache prune will be skipped"
+  else warn "docker not installed yet (installer installs it)"; fi
+  say "OS: $(uname -s) $(uname -m) | NO_PULL=$NO_PULL | INSTALL_DIR=$INSTALL_DIR"
+  [ "$fail" = 0 ] && say "✅ Self-test passed (installer $VERSION)." || say "❌ Self-test found blocking problems above."
+  return "$fail"; }
 
 # ---------- model catalogue: name|sizeGB|ramGB|speed|best use ----------
 MODELS=(
@@ -129,6 +180,54 @@ docker_disk_check(){
   fi
 }
 
+
+# ---------- data dir: bind mounts on the BIG partition ----------
+# Named Docker volumes live under the Docker data-root — often the small
+# root partition. qwen3:4b pull died at 97% writing the Ollama blob there
+# (live 2026-12-16, app healthy) while /data had room. So app-data and
+# ollama-data are BIND MOUNTS under $PAI_DATA_DIR, chosen on the largest
+# writable partition (/data, install dir, $HOME). Images/build cache still
+# use the Docker partition; models/chats use the data partition.
+DATA_DIR=""; DATA_FREE_GB=-1; DATA_MOUNT=""
+mount_of(){ df -Pk "$1" 2>/dev/null | awk 'NR==2{print $6}'; }
+writable_ancestor(){ local p="$1"; while [ ! -d "$p" ]; do p="$(dirname "$p")"; done
+  [ -w "$p" ] && echo "$p"; }
+choose_data_dir(){
+  if [ -n "${PAI_DATA_DIR:-}" ]; then DATA_DIR="$PAI_DATA_DIR"
+  elif [ -f "$INSTALL_DIR/.env" ] && grep -q '^PAI_DATA_DIR=.\+' "$INSTALL_DIR/.env"; then
+    DATA_DIR="$(grep -E '^PAI_DATA_DIR=' "$INSTALL_DIR/.env" | cut -d= -f2-)"
+  else
+    local cand anc free best_free=-1
+    for cand in "$INSTALL_DIR/data" "/data/personalai-node-data" \
+                "$HOME/personalai-node-data" "/data/home/personalai-node-data"; do
+      anc="$(writable_ancestor "$cand")"; [ -z "$anc" ] && continue
+      free="$(free_gb_of "$anc")"; [ -z "$free" ] && continue
+      # strictly greater wins, so ties keep the install-dir candidate
+      if [ "$free" -gt "$best_free" ]; then best_free="$free"; DATA_DIR="$cand"; fi
+    done
+    [ -z "$DATA_DIR" ] && DATA_DIR="$INSTALL_DIR/data"
+  fi
+  case "$DATA_DIR" in /*) :;; *) DATA_DIR="$INSTALL_DIR/${DATA_DIR#./}";; esac
+  local anc; anc="$(writable_ancestor "$DATA_DIR")"
+  if [ -n "${PAI_DATA_FREE_GB:-}" ]; then DATA_FREE_GB="$PAI_DATA_FREE_GB"
+  elif [ -n "$anc" ]; then DATA_FREE_GB="$(free_gb_of "$anc")"; fi
+  [ -n "$anc" ] && DATA_MOUNT="$(mount_of "$anc")"
+  say "🗄️  Data dir (bind mounts, app+models): $DATA_DIR — free ${DATA_FREE_GB}GB on ${DATA_MOUNT:-?}"
+  if [ "$DRY_RUN" = 1 ]; then
+    say "[dry-run] mkdir -p $DATA_DIR/app-data $DATA_DIR/ollama-data"
+  else
+    mkdir -p "$DATA_DIR/app-data" "$DATA_DIR/ollama-data" \
+      || die "Cannot create $DATA_DIR — set PAI_DATA_DIR to a writable path on a big partition and re-run."
+  fi
+  # Existing named volumes from pre-v3.5 installs hold chats/models/identity.
+  if have docker && docker volume ls -q 2>/dev/null | grep -qE 'personalai-node_(app|ollama)-data'; then
+    warn "Old named Docker volumes found (personalai-node_app-data / _ollama-data)."
+    say "   New bind-mount data dir starts EMPTY unless you migrate first:"
+    say "   docs/DISK-FULL-FIX.md → 'Migrate named volumes to bind mounts'"
+    say "   (copy via temp container; never delete volumes until verified)."
+  fi
+}
+
 # ---------- preflight ----------
 OS_ID="unknown"; OS_FAMILY="unknown"; ARCH="$(uname -m)"; RAM_GB=0; DISK_GB=0; CPUS=1
 preflight(){
@@ -187,8 +286,18 @@ offer_swap(){
 fetch_code(){
   if [ -f "$(dirname "$0")/docker-compose.yml" ] && [ -f "$(dirname "$0")/src/server.js" ]; then
     INSTALL_DIR="$(cd "$(dirname "$0")" && pwd)"; say "📁 Using local node folder: $INSTALL_DIR"; return; fi
-  if [ -d "$INSTALL_DIR/.git" ]; then say "⬇️  Updating code in $INSTALL_DIR"
-    run git -C "$INSTALL_DIR" pull --ff-only || warn "git pull failed — keeping existing code."
+  if [ -d "$INSTALL_DIR/.git" ]; then
+    if [ "$NO_PULL" = 1 ]; then
+      warn "PAI_NO_PULL=1 / --no-pull: skipping git pull in $INSTALL_DIR (local code kept as-is)."
+    elif [ -n "$(git -C "$INSTALL_DIR" status --porcelain 2>/dev/null)" ]; then
+      # A local fix (e.g. sed removing a bad flag) must never be silently
+      # overwritten by pulling an older GitHub copy over it.
+      warn "Local changes in $INSTALL_DIR — skipping git pull to protect them."
+      git -C "$INSTALL_DIR" status --short 2>/dev/null | sed 's/^/   /'
+      say "   To update from GitHub anyway: commit/stash those changes, or delete the folder and re-run."
+      say "   To silence this: PAI_NO_PULL=1 ./install.sh"
+    else say "⬇️  Updating code in $INSTALL_DIR"
+      run git -C "$INSTALL_DIR" pull --ff-only || warn "git pull failed — keeping existing code."; fi
   elif have git; then say "⬇️  Cloning $REPO (branch $BRANCH) → $INSTALL_DIR"
     if [ "$DRY_RUN" = 1 ]; then say "[dry-run] git clone --depth 1 -b $BRANCH $REPO $INSTALL_DIR"
     else git clone --depth 1 -b "$BRANCH" "$REPO" "$INSTALL_DIR" 2>/dev/null \
@@ -244,20 +353,30 @@ choose_build_mode(){
   fi
 }
 check_disk_for_build(){
-  # Rough need: Ollama image ~3GB + app image (slim ~0.3 / full ~2.5 incl.
-  # build cache) + chosen models + 2GB headroom.
+  # Two partitions, two budgets (v3.5 bind mounts):
+  #  - Docker partition: images + build cache (Ollama image ~3GB, app
+  #    slim ~1 / full ~5 incl. cache, +1GB headroom). NO models here.
+  #  - Data partition ($PAI_DATA_DIR): chosen models + app data + 2GB
+  #    headroom (Ollama needs temp space while pulling a blob).
   local app_gb=1; [ "$PAI_INSTALL_BROWSER" = 1 ] && app_gb=5
-  local need; need=$(awk "BEGIN{printf \"%d\", 3+$app_gb+$MODEL_TOTAL_GB+2+0.99}")
-  local avail="$DISK_GB"
-  [ "$DOCKER_FREE_GB" -ge 0 ] && [ "$DOCKER_FREE_GB" -lt "$avail" ] && avail="$DOCKER_FREE_GB"
-  say "💾 Disk check: need ~${need}GB (Docker/Ollama/app/models/headroom), free home=${DISK_GB}GB docker-partition=${DOCKER_FREE_GB}GB."
-  if [ "$avail" -lt "$need" ]; then
-    warn "Not enough free disk for this selection."
-    say "   Recover space:  df -h; df -i; docker system df"
-    say "                   docker builder prune -af && docker image prune -af  # keeps volumes/models"
-    say "   Or move Docker data-root to /data/docker (docs/DISK-FULL-FIX.md), fewer/smaller models, slim is already default."
-    [ "$DRY_RUN" != 1 ] && [ "${PAI_FORCE:-0}" != 1 ] && \
-      die "Stopping before the build fills the disk. Free space, then re-run (PAI_FORCE=1 overrides)."
+  local docker_need=$((3+app_gb+1))
+  local data_need; data_need=$(awk "BEGIN{printf \"%d\", $MODEL_TOTAL_GB+2+0.99}")
+  [ -z "$DATA_DIR" ] && choose_data_dir
+  say "💾 Disk check: images need ~${docker_need}GB on docker-partition (free ${DOCKER_FREE_GB}GB); models+data need ~${data_need}GB on data-partition ${DATA_MOUNT:-?} (free ${DATA_FREE_GB}GB, dir $DATA_DIR)."
+  local fail=0
+  if [ "$DOCKER_FREE_GB" -ge 0 ] && [ "$DOCKER_FREE_GB" -lt "$docker_need" ]; then
+    warn "Docker partition too small for images (${DOCKER_FREE_GB}GB free < ${docker_need}GB)."
+    say "   Recover: docker builder prune -af && docker image prune -af  # cache/images only, keeps data"
+    say "   Or move Docker data-root to /data/docker (docs/DISK-FULL-FIX.md)."
+    fail=1
+  fi
+  if [ "$DATA_FREE_GB" -ge 0 ] && [ "$DATA_FREE_GB" -lt "$data_need" ]; then
+    warn "Data partition too small for chosen models (${DATA_FREE_GB}GB free < ${data_need}GB at $DATA_DIR)."
+    say "   Pick fewer/smaller models, free space, or point PAI_DATA_DIR at a bigger partition."
+    fail=1
+  fi
+  if [ "$fail" = 1 ] && [ "$DRY_RUN" != 1 ] && [ "${PAI_FORCE:-0}" != 1 ]; then
+    die "Stopping before the disk fills. Fix above, then re-run (PAI_FORCE=1 overrides)."
   fi
 }
 
@@ -324,14 +443,14 @@ choose_models(){
       warn "$m wants ~${ram}GB RAM, you have ${RAM_GB}GB — will be slow/swap or fail."
     local sz; sz="$(model_field "$m" 2)"; [ "$sz" != "?" ] && total=$(awk "BEGIN{print $total+$sz}"); done
   MODEL_TOTAL_GB="$total"
-  say "   Chosen: ${CHOSEN_MODELS:-none (cloud only)}  (~${total}GB download, free disk ${DISK_GB}GB)"
-  [ "$(awk "BEGIN{print ($total>$DISK_GB-8)}")" = 1 ] && warn "Models may exceed free disk — reduce selection."
+  say "   Chosen: ${CHOSEN_MODELS:-none (cloud only)}  (~${total}GB download into $DATA_DIR, free there ${DATA_FREE_GB}GB)"
+  [ "$DATA_FREE_GB" -ge 0 ] && [ "$(awk "BEGIN{print ($total>$DATA_FREE_GB-2)}")" = 1 ] && warn "Models may exceed free space on data partition — reduce selection."
 }
 
 # ---------- .env + compose override ----------
 write_env(){
   local env="$INSTALL_DIR/.env"
-  if [ "$DRY_RUN" = 1 ]; then say "[dry-run] write $env (chmod 600, secrets hidden, PAI_BASE_IMAGE=$PAI_BASE_IMAGE PAI_INSTALL_BROWSER=$PAI_INSTALL_BROWSER) + docker-compose.override.yml access=$ACCESS"; return; fi
+  if [ "$DRY_RUN" = 1 ]; then say "[dry-run] write $env (chmod 600, secrets hidden, PAI_DATA_DIR=$DATA_DIR PAI_BASE_IMAGE=$PAI_BASE_IMAGE PAI_INSTALL_BROWSER=$PAI_INSTALL_BROWSER) + docker-compose.override.yml access=$ACCESS"; return; fi
   [ -f "$env" ] && cp "$env" "$env.bak.$(date +%Y%m%d%H%M%S)"
   umask 077
   cat > "$env" <<EOF
@@ -348,6 +467,7 @@ TWINGATE_REFRESH_TOKEN=${TWINGATE_REFRESH_TOKEN:-}
 TS_AUTHKEY=${TS_AUTHKEY:-}
 TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
 TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+PAI_DATA_DIR=$DATA_DIR
 PAI_BASE_IMAGE=$PAI_BASE_IMAGE
 PAI_INSTALL_BROWSER=$PAI_INSTALL_BROWSER
 BROWSER_WS_ENDPOINT=$([ "$BROWSER_PROFILE" = 1 ] && echo "ws://browser:3000/" || echo "")
@@ -369,25 +489,33 @@ EOF
 }
 compose(){ (cd "$INSTALL_DIR" && docker compose "$@"); }
 start_stack(){
+  COMPOSE_VERSION="$(compose_version)"
+  say "🐳 Docker Compose $COMPOSE_VERSION (flags probed for compatibility)"
   local profiles=""
-  [ "$ACCESS" = twingate ] && profiles="$profiles --profile twingate"
-  [ "$ACCESS" = tailscale ] && profiles="$profiles --profile tailscale"
-  [ "${BROWSER_PROFILE:-0}" = 1 ] && profiles="$profiles --profile browser"
+  if compose_supports up "--profile"; then
+    [ "$ACCESS" = twingate ] && profiles="$profiles --profile twingate"
+    [ "$ACCESS" = tailscale ] && profiles="$profiles --profile tailscale"
+    [ "${BROWSER_PROFILE:-0}" = 1 ] && profiles="$profiles --profile browser"
+  elif [ "$ACCESS" = twingate ] || [ "$ACCESS" = tailscale ] || [ "${BROWSER_PROFILE:-0}" = 1 ]; then
+    warn "This Compose ($COMPOSE_VERSION) has no --profile support — optional services skipped; main app still installs. Upgrade Compose for Twingate/Tailscale/browser services."
+  fi
+  local pull_args=""
+  compose_supports pull "--ignore-buildable" && pull_args="--ignore-buildable"
   say "🚀 Building + starting stack — $BUILD_MODE…"
   say "💾 Before build: docker-partition free=${DOCKER_FREE_GB}GB ($DOCKER_ROOT)"
   if [ "$DRY_RUN" = 1 ]; then
     say "[dry-run] docker builder prune -af (offered; PAI_PRUNE_CACHE=1 auto)"
-    say "[dry-run] docker compose $profiles pull --ignore-buildable || true"
-    say "[dry-run] BUILDKIT_PROGRESS=plain docker compose $profiles up -d --build --pull=false  # BASE_IMAGE=$PAI_BASE_IMAGE INSTALL_BROWSER=$PAI_INSTALL_BROWSER"
+    say "[dry-run] docker compose $profiles pull $pull_args || true"
+    say "[dry-run] BUILDKIT_PROGRESS=plain docker compose $profiles up -d --build  # BASE_IMAGE=$PAI_BASE_IMAGE INSTALL_BROWSER=$PAI_INSTALL_BROWSER"
     say "[dry-run] on 'no space left': auto-retry slim (node:22-bookworm-slim, INSTALL_BROWSER=0, no browser profile)"
     return; fi
   if [ "${PAI_PRUNE_CACHE:-0}" = 1 ] || { [ "$NONINTERACTIVE" != 1 ] && ask_yes "Prune Docker build cache before building (frees space, keeps volumes/models)?" y; }; then
     docker builder prune -af >/dev/null 2>&1 || true; say "🧹 Build cache pruned."
     docker_disk_check
   fi
-  compose $profiles pull --ignore-buildable >/dev/null 2>&1 || true
+  compose $profiles pull $pull_args >/dev/null 2>&1 || true
   local log; log="$(mktemp)"
-  if BUILDKIT_PROGRESS=plain compose $profiles up -d --build --pull=false 2>&1 | tee "$log"; then
+  if BUILDKIT_PROGRESS=plain compose $profiles up -d --build 2>&1 | tee "$log"; then
     rm -f "$log"
   elif grep -qiE 'no space left|not enough space|disk quota' "$log"; then
     warn "Build hit 'no space left' — auto-retrying SLIM (no Chromium, no browser profile)…"
@@ -396,9 +524,11 @@ start_stack(){
     if [ -f "$INSTALL_DIR/.env" ]; then
       sed -i 's|^PAI_BASE_IMAGE=.*|PAI_BASE_IMAGE=node:22-bookworm-slim|; s|^PAI_INSTALL_BROWSER=.*|PAI_INSTALL_BROWSER=0|; s|^BROWSER_WS_ENDPOINT=.*|BROWSER_WS_ENDPOINT=|' "$INSTALL_DIR/.env" || true
     fi
-    profiles=""; [ "$ACCESS" = twingate ] && profiles="--profile twingate"
-    [ "$ACCESS" = tailscale ] && profiles="--profile tailscale"
-    BUILDKIT_PROGRESS=plain compose $profiles up -d --build --pull=false \
+    profiles=""
+    if compose_supports up "--profile"; then
+      [ "$ACCESS" = twingate ] && profiles="--profile twingate"
+      [ "$ACCESS" = tailscale ] && profiles="--profile tailscale"; fi
+    BUILDKIT_PROGRESS=plain compose $profiles up -d --build \
       || { rm -f "$log"; disk_report; docker_disk_check; die "Slim retry also failed — see docs/DISK-FULL-FIX.md (move Docker data-root to /data/docker), then re-run ./install.sh"; }
     rm -f "$log"; say "✅ Slim retry succeeded. Add browser later: docker compose --profile browser up -d"
   else
@@ -414,7 +544,7 @@ pull_models(){
   local m; IFS=',' read -ra ms <<<"$CHOSEN_MODELS"
   for m in "${ms[@]}"; do [ -z "$m" ] && continue; say "⬇️  Pulling $m …"
     if [ "$DRY_RUN" = 1 ]; then say "[dry-run] docker exec personalai-ollama ollama pull $m"
-    else docker exec personalai-ollama ollama pull "$m" || warn "Pull $m failed — retry later in Models page."; fi; done
+    else docker exec personalai-ollama ollama pull "$m" || warn "Pull $m failed — check free space at $DATA_DIR (df -h \"$DATA_DIR\"), prune cache/images only, retry in Models page."; fi; done
   if [ -n "$HF_GGUF_URL" ]; then say "⬇️  Importing HuggingFace GGUF as $HF_MODEL_NAME …"
     if [ "$DRY_RUN" = 1 ]; then say "[dry-run] download GGUF, docker cp, ollama create $HF_MODEL_NAME"
     else mkdir -p "$INSTALL_DIR/models"
@@ -444,17 +574,23 @@ summary(){
   say "   Next: open UI → create owner → add cloud key (optional) → Worker Fleet check."
   [ "$NODE_KIND" = instabox ] && say "   InstaBox: take a SNAPSHOT now so model+setup survive; machine auto-pauses idle (legit)."
   say "   Update:  cd $INSTALL_DIR && ./install.sh --update"
-  say "   Backup:  docker run --rm -v personalai-node_app-data:/d -v \$PWD:/b alpine tar czf /b/app-data-backup.tgz -C /d ."
-  say "   Remove:  ./install.sh --uninstall   (data kept; --purge deletes volumes)"
+  say "   Data:    $DATA_DIR (bind mounts — back up this folder; models in ollama-data/)"
+  say "   Backup:  tar czf app-data-backup.tgz -C \"$DATA_DIR\" app-data"
+  say "   Remove:  ./install.sh --uninstall   (data kept in $DATA_DIR; --purge deletes it after confirm)"
   say "   Firewall: no inbound port needed for Fleet. Never port-forward 8787."
 }
 do_uninstall(){
   fetch_code 2>/dev/null || true
-  if [ "$PURGE" = 1 ]; then ask_yes "DELETE all Node data volumes (chats/models)?" n || die "Cancelled."
-    run compose down -v; else run compose down; say "Data volumes kept."; fi
+  choose_data_dir
+  if [ "$PURGE" = 1 ]; then ask_yes "DELETE all Node data in $DATA_DIR (chats/models)?" n || die "Cancelled."
+    run compose down -v
+    case "$DATA_DIR" in /|/data|"$HOME"|"$INSTALL_DIR") die "Refusing to delete unsafe PAI_DATA_DIR=$DATA_DIR — remove manually.";;
+      *) run rm -rf "$DATA_DIR";; esac
+  else run compose down; say "Data kept in $DATA_DIR (bind mounts)."; fi
   say "Uninstalled. Folder kept at $INSTALL_DIR"; }
 main(){
   say "=== PersonalAI Node installer $VERSION ==="
+  [ "$SELF_TEST" = 1 ] && { self_test; return $?; }
   preflight
   [ "$ACTION" = uninstall ] && { do_uninstall; return; }
   install_deps; offer_swap; fetch_code
@@ -472,12 +608,15 @@ main(){
       [ "$PAI_INSTALL_BROWSER" = 1 ] && BUILD_MODE="full (Playwright/Chromium browser tools)" || BUILD_MODE="slim (no bundled Chromium)"
       say "🧱 Build: $BUILD_MODE (from .env)"
     fi
+    choose_data_dir
+    grep -q '^PAI_DATA_DIR=' "$INSTALL_DIR/.env" || { printf 'PAI_DATA_DIR=%s\n' "$DATA_DIR" >> "$INSTALL_DIR/.env"
+      say "   Added PAI_DATA_DIR=$DATA_DIR to .env (v3.5 bind mounts; migrate old named volumes per docs/DISK-FULL-FIX.md if you had chats/models)."; }
     check_disk_for_build
     grep -q '^BROWSER_WS_ENDPOINT=ws://browser' "$INSTALL_DIR/.env" && BROWSER_PROFILE=1
     grep -q '^TWINGATE_NETWORK=.\+' "$INSTALL_DIR/.env" && ACCESS=twingate
     start_stack; run docker image prune -f >/dev/null 2>&1 || true
-    say "✅ Updated. Data volumes preserved."; return; fi
-  wizard; write_env; start_stack; pull_models; verify_fleet; summary
+    say "✅ Updated. Data preserved in $DATA_DIR."; return; fi
+  choose_data_dir; wizard; write_env; start_stack; pull_models; verify_fleet; summary
 }
 # run only when executed, not sourced (tests source functions)
 if [ "${BASH_SOURCE[0]:-$0}" = "$0" ] || [ -z "${BASH_SOURCE[0]:-}" ]; then main "$@"; fi

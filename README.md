@@ -177,13 +177,17 @@ From the install folder:
 
 ```bash
 ./install.sh --update
-./install.sh --uninstall          # keeps data volumes
-./install.sh --uninstall --purge  # deletes data volumes after confirmation
+./install.sh --uninstall          # keeps data dir (bind mounts)
+./install.sh --uninstall --purge  # deletes data dir after confirmation
 ```
 
-Update preserves `.env` and Docker volumes. Back up app data before major
-changes; the installer summary prints a backup command for the installed
-volume name. Also use the in-app backup/export where available.
+Update preserves `.env` and data. Since v3.5, app data and Ollama models
+are **bind mounts** under `PAI_DATA_DIR` (installer picks the largest
+writable partition, e.g. `/data/...`) — not named Docker volumes on the
+small Docker partition, which filled during model pull. Back up that
+folder (`app-data/`; models in `ollama-data/`) before major changes, and
+use the in-app backup/export where available. Migrating old named
+volumes: [docs/DISK-FULL-FIX.md](docs/DISK-FULL-FIX.md).
 
 ## Configuration
 
@@ -196,17 +200,20 @@ Copy `.env.example` to `.env` for manual installs. Important names:
 - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`
 - `INSTABOX_API_KEY`, `INSTABOX_MACHINE_ID` (optional suspend call)
 - `COMFYUI_URL`, `BROWSER_WS_ENDPOINT`
+- `PAI_DATA_DIR` (app+model bind-mount dir on the big partition;
+  installer auto-detects, default `./data`)
 - `PAI_BASE_IMAGE`, `PAI_INSTALL_BROWSER` (build mode; slim =
   `node:22-bookworm-slim` + `0`, required on InstaBox/small disks)
 
 Values belong only in local `.env` or the provider dashboard. `.env` is
 git-ignored.
 
-## Recovery: "no space left on device" during build
+## Recovery: "no space left on device" (build or model pull)
 
 Seen on 20 GiB InstaBox **and on 60GB+ machines** whose Docker partition
-is small. v3.4 slim-default + Docker-partition checks prevent it; to
-recover a machine that already failed:
+is small — during build (Chromium) and during model pull (named volumes
+on that partition, app healthy). v3.4 slim-default + v3.5 bind-mount
+data dir on the big partition prevent it; to recover:
 
 ```bash
 df -h; df -i                 # which partition/inodes are actually full?
@@ -218,7 +225,8 @@ cd ~/personalai-node
 
 Still full? Move Docker's data-root to `/data/docker` — step-by-step in
 [docs/DISK-FULL-FIX.md](docs/DISK-FULL-FIX.md).
-Never run `docker volume prune` — that deletes your chats and models.
+Never run `docker volume prune` — that can delete your chats/models
+(old named volumes until migrated and verified).
 
 ## Documentation
 

@@ -74,3 +74,70 @@ blindly; containerd-snapshotter installs also keep state under
 way or set `"features": {"containerd-snapshotter": false}` and restart.
 Also check inodes (`df -i`): 100% inodes = delete many-small-files junk
 (old build caches) even if GB look free.
+
+## v3.5: model pull filled the Docker partition (app healthy)
+
+Second live failure (2026-12-16): stack built and `/health` was OK, then
+`ollama pull qwen3:4b` died at 97% — `no space left` writing
+`/root/.ollama/models/blobs/sha256-…-partial`. Cause: `ollama-data` (and
+`app-data`) were **named Docker volumes**, which live under the Docker
+data-root on the small partition, even though the install/big partition
+had room.
+
+Fix: app-data and ollama-data are now **bind mounts** under
+`${PAI_DATA_DIR:-./data}`:
+
+```yaml
+app:    volumes: ["${PAI_DATA_DIR:-./data}/app-data:/data"]
+ollama: volumes: ["${PAI_DATA_DIR:-./data}/ollama-data:/root/.ollama"]
+```
+
+The installer detects the **largest writable partition** (`/data`,
+install dir, `$HOME`), writes `PAI_DATA_DIR` to `.env`, creates
+`app-data/` + `ollama-data/`, and checks two budgets separately:
+images/build-cache against the **Docker partition**, models+data
+(incl. 2GB pull headroom) against the **data partition**.
+
+### Immediate recovery (model pull died, app healthy)
+
+```bash
+cd ~/personalai-node            # or /data/home/personalai-node
+docker builder prune -af        # cache only
+docker image prune -af          # unused images only — NEVER volume prune
+df -h . /data /var/lib/docker   # confirm which partition is big
+# point data at the big partition (example: install dir is on /data):
+echo "PAI_DATA_DIR=$PWD/data" >> .env    # or /data/personalai-node-data
+mkdir -p data/app-data data/ollama-data  # match PAI_DATA_DIR if different
+docker compose up -d            # recreates containers on bind mounts
+curl -s http://127.0.0.1:8787/health
+docker exec personalai-ollama ollama pull qwen3:4b
+```
+
+(Or upload the v3.5 files and run `./install.sh --update`, which detects
+and writes `PAI_DATA_DIR` for you, then pull the model.)
+
+### Migrate named volumes to bind mounts (existing chats/models)
+
+Copy via a temp container. **Never delete the old volumes until the new
+bind-mount stack is verified** (health OK, chats/models present).
+
+```bash
+cd ~/personalai-node
+docker compose down             # stop writers; volumes are kept
+mkdir -p data/app-data data/ollama-data
+docker run --rm -v personalai-node_app-data:/from -v "$PWD/data/app-data:/to" \
+  alpine sh -c 'cp -a /from/. /to/'
+docker run --rm -v personalai-node_ollama-data:/from -v "$PWD/data/ollama-data:/to" \
+  alpine sh -c 'cp -a /from/. /to/'
+grep -q '^PAI_DATA_DIR=' .env || echo "PAI_DATA_DIR=$PWD/data" >> .env
+docker compose up -d
+curl -s http://127.0.0.1:8787/health
+docker exec personalai-ollama ollama list   # models present?
+# Only after verifying everything: reclaim the small partition
+docker volume rm personalai-node_app-data personalai-node_ollama-data
+```
+
+Volume names may differ if the Compose project name differs — check
+`docker volume ls`. If `PAI_DATA_DIR` is not `$PWD/data`, use that path
+in the `-v …:/to` mounts instead. A partial failed model blob in the old
+volume is harmless; re-pull after migrating (Ollama resumes/replaces it).

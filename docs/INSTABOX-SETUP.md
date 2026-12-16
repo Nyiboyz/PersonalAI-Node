@@ -159,7 +159,7 @@ idle stop.
 
 After steps 4–5 pass, take a machine **snapshot** in InstaBox. That is
 your restore point before upgrades or experiments. Remember the
-snapshot contains `.env` and the app-data volume (secrets, chats,
+snapshot contains `.env` and the app-data dir (secrets, chats,
 keys) — treat it as secret-bearing: don't share it, and rotate secrets
 if you ever restore it somewhere less trusted. Re-snapshot after a
 verified upgrade; keep the old snapshot until the new one passes

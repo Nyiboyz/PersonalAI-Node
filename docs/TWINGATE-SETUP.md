@@ -7,7 +7,7 @@
 4. Add Resource: address `personalai-app`, port `8787`, protocol TCP.
    (Connector and app share the Compose network, so the name resolves.)
    Alternative resource: VM LAN IP, port 8787 — then also change app port
-   binding from 127.0.0.1 to LAN as documented in README (LAN access).
+   binding from 127.0.0.1 to LAN as documented in START-HERE.
 5. Start: `docker compose --profile twingate up -d`
    (Portainer: add TWINGATE_* env vars, enable profile via stack env
    COMPOSE_PROFILES=twingate if your Portainer version supports it.)

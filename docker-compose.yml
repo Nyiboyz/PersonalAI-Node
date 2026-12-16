@@ -1,4 +1,5 @@
-# PersonalAI Node v3.4 (slim default; browser = optional profile) — full VM/VPS edition + Worker wake bridge + fleet identity.
+# PersonalAI Node v3.5 (slim default; data = bind mounts on big partition;
+# browser = optional profile) — full VM/VPS edition + Worker wake bridge + fleet identity.
 # Security defaults: app only on 127.0.0.1, Ollama NO published port.
 # Remote access via Twingate (recommended; Tailscale blocked in Myanmar) — never port-forward 8787.
 services:
@@ -28,7 +29,7 @@ services:
       BROWSER_WS_ENDPOINT: "${BROWSER_WS_ENDPOINT:-}"
       # Fleet identity (v3.3): stable node id/name/kind declared to the
       # Worker. NODE_ID empty = generated once + persisted in app-data
-      # volume. Register the exact id in the Worker Fleet UI.
+      # dir. Register the exact id in the Worker Fleet UI.
       # NODE_KIND: proxmox | instabox | oracle | modal | vps | other
       NODE_ID: "${NODE_ID:-}"
       NODE_NAME: "${NODE_NAME:-}"
@@ -44,7 +45,10 @@ services:
     ports:
       - "127.0.0.1:${APP_PORT:-8787}:8787"
     volumes:
-      - app-data:/data
+      # Bind mount (NOT a named volume): named volumes live on the small
+      # Docker partition and filled during model pull (live 2026-12-16).
+      # Installer sets PAI_DATA_DIR to the largest writable partition.
+      - "${PAI_DATA_DIR:-./data}/app-data:/data"
       # Drop-in plugins (see docs/PLUGINS.md). Read-only; restart app to load.
       - ./plugins:/app/plugins:ro
     depends_on:
@@ -64,7 +68,8 @@ services:
     restart: unless-stopped
     # No ports published: only the app container can reach Ollama.
     volumes:
-      - ollama-data:/root/.ollama
+      # Models on the big/data partition via bind mount (see app above).
+      - "${PAI_DATA_DIR:-./data}/ollama-data:/root/.ollama"
     # GPU (optional, NVIDIA): uncomment below.
     # deploy:
     #   resources:
@@ -141,7 +146,6 @@ services:
     cpus: 1.0
 
 volumes:
-  app-data:
-  ollama-data:
+  # app-data/ollama-data are bind mounts under ${PAI_DATA_DIR:-./data}
   comfyui-data:
   tailscale-data:

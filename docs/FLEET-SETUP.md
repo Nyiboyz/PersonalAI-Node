@@ -28,14 +28,14 @@ Rules that matter:
 - **Set `NODE_ID` explicitly on every node** and register that exact
   id in the Worker Fleet UI (step 3). Matching is exact.
 - If `NODE_ID` is empty, the Node generates one (`<kind>-<12 hex>`)
-  once and persists it in the app-data volume
+  once and persists it in the app-data dir
   (`node-identity.json`), so restarts/upgrades keep it. Read it in
   **Settings → Node identity (fleet)** and register that.
 - An env `NODE_ID` always wins and is also written to the persisted
   file, so removing it from `.env` later does not silently change
   identity. To deliberately reset identity: stop the stack, delete
-  `node-identity.json` from the app-data volume, start, re-register.
-- **Never clone** a node's `.env` + app-data volume to a second
+  `node-identity.json` from the app-data dir, start, re-register.
+- **Never clone** a node's `.env` + app-data dir to a second
   machine without changing `NODE_ID`. Two nodes with one id will both
   claim each other's routed jobs.
 - Identity is **not a secret** (shown in Settings, sent as the
@@ -197,8 +197,8 @@ Honest notes before you start:
   Worker only. For the UI, run the Twingate connector profile
   (outbound-only) exactly as in TWINGATE-SETUP.md. Remember Ubuntu
   images also have host iptables rules — both layers must agree.
-- Keep the boot volume + Docker volumes backed up/snapshotted; the
-  app-data volume holds identity, users, keys (encrypted) and chats.
+- Keep the boot volume + data dir backed up/snapshotted; the
+  app-data dir holds identity, users, keys (encrypted) and chats.
 
 ### Modal (`NODE_KIND=modal`, GPU endpoint, scales to zero)
 
@@ -236,5 +236,5 @@ never public 8787.
 | Jobs released `not-for-this-node` | Fleet UI id ≠ node `NODE_ID`, job model not declared here, or capability missing (e.g. screenshot routed to slim InstaBox) — check Settings → Node identity + declared models/capabilities |
 | Declared models empty | Ollama container offline or no model pulled; pull in Model Manager, wait ≤60s for re-declaration |
 | Two nodes fighting over jobs | Duplicated `NODE_ID` (cloned `.env`/volume) — give each machine its own id |
-| Identity changed after upgrade | app-data volume was recreated/deleted; set explicit `NODE_ID` in `.env` to pin it |
+| Identity changed after upgrade | app-data dir was recreated/deleted; set explicit `NODE_ID` in `.env` to pin it |
 | Modal job slow first time | GPU cold start after scale-to-zero; expected — see template notes |

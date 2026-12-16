@@ -15,7 +15,7 @@ const crypto = require("node:crypto");
 const { execFile, spawn } = require("node:child_process");
 const vm = require("node:vm");
 
-const VERSION = "3.4.0";
+const VERSION = "3.5.0";
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");
 const OLLAMA_URL = (process.env.OLLAMA_URL || "http://ollama:11434").replace(/\/$/, "");
 const PORT = Number(process.env.PORT || 8787);
