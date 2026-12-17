@@ -245,6 +245,7 @@ or pull a local model in Models.
 From the install folder:
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/Nyiboyz/PersonalAI-Node/main/install.sh | bash -s -- --update
 ./install.sh --update
 ./install.sh --uninstall          # keeps data dir (bind mounts)
 ./install.sh --uninstall --purge  # deletes data dir after confirmation
