@@ -191,7 +191,7 @@ after(async () => {
 });
 
 test("declaration: tools + connectors exact public shape, no secrets", async () => {
-  assert.equal(mod.VERSION, "3.11.0");
+  assert.equal(mod.VERSION, "3.11.1");
   const declaration = mod._publicDeclaration(await mod._refreshDeclaration(mod._nodeIdentity(), { force: true }));
   assert.ok(Array.isArray(declaration.tools) && declaration.tools.length >= 16);
   for (const tool of declaration.tools)
@@ -245,7 +245,7 @@ test("declaration: tools + connectors exact public shape, no secrets", async () 
     const heartbeat = await waitFor(
       () => worker.heartbeats.find((h) => h.nodeId === NODE_ID && Array.isArray(h.tools)),
       "heartbeat with tools declaration");
-    assert.equal(heartbeat.version, "3.11.0");
+    assert.equal(heartbeat.version, "3.11.1");
     assert.ok(heartbeat.tools.some((t) => t.id === "calculator"));
     assert.ok(heartbeat.connectors.some((c) => c.id === connectorId && c.status === "ready"));
     assert.ok(!JSON.stringify(heartbeat).includes("super-secret-value-123"));

@@ -1,6 +1,6 @@
 "use strict";
 /**
- * Worker-mediated model transfer (v3.11.0).
+ * Worker-mediated model transfer (v3.11.1).
  *
  * Why: the Node UI Export/Import needs direct access to the Node
  * (Twingate/LAN). With this, the Worker web UI Export button queues a

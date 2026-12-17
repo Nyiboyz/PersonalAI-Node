@@ -263,9 +263,12 @@ install_deps(){
     elif [ "$OS_FAMILY" = debian ] || [ "$OS_FAMILY" = rhel ]; then
       curl -fsSL https://get.docker.com | $SUDO sh || die "Docker install failed — see docs.docker.com/engine/install"
     else die "Unsupported distro for auto Docker install — install Docker manually, re-run."; fi
-    run $SUDO systemctl enable --now docker 2>/dev/null || true
     [ "$(id -u)" -ne 0 ] && run $SUDO usermod -aG docker "$USER" || true
   fi
+  # v3.11.1: Docker must start on boot/reboot even if it was already
+  # installed (previously only enabled on fresh Docker install, so a
+  # rebooted VM stayed offline until someone started Docker by hand).
+  if [ "$DRY_RUN" = 0 ]; then run $SUDO systemctl enable --now docker 2>/dev/null || true; fi
   # log rotation + timezone (gaps Kyaw didn't ask, good defaults)
   if [ "$DRY_RUN" = 0 ] && [ ! -f /etc/docker/daemon.json ]; then
     printf '{"log-driver":"json-file","log-opts":{"max-size":"10m","max-file":"3"}}\n' | $SUDO tee /etc/docker/daemon.json >/dev/null 2>&1 || true

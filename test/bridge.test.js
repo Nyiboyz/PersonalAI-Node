@@ -248,3 +248,38 @@ test("env-configured start (WORKER_URL + NODE_PAIRING_SECRET) + Settings UI card
     delete process.env.NODE_PAIRING_SECRET;
   }
 });
+
+test("v3.11.1 pause/resume: idle-stopped bridge restarts polling on clock jump", async () => {
+  mod._startBridge(bridgeOpts({ idleStopMs: 300, pollInitialMs: 20, pollMaxMs: 40, resumeCheckMs: 60000, resumeJumpMs: 90000 }));
+  await waitFor(() => mod._bridgeStatus().stoppedReason === "idle", "idle stop before pause");
+  const claimsAtStop = worker.claims.length;
+  // Simulate InstaBox pause/resume: watchdog timer scheduled before
+  // pause fires after resume with a large wall-clock jump.
+  const cfg = mod._bridgeConfig(bridgeOpts({ idleStopMs: 60000, resumeCheckMs: 30000, resumeJumpMs: 90000 }));
+  const restarted = mod._checkBridgeResume(cfg, Date.now() - 10 * 60 * 1000, Date.now());
+  assert.equal(restarted, true);
+  await waitFor(() => worker.claims.length > claimsAtStop, "polling resumed after machine resume");
+  assert.ok(mod._bridgeStatus().resumedAt, "resumedAt recorded");
+  assert.equal(mod._bridgeStatus().running, true);
+  await mod._stopBridge();
+});
+
+test("v3.11.1 network outage does not idle-stop bridge permanently", async () => {
+  let calls = 0;
+  mod._startBridge(bridgeOpts({
+    idleStopMs: 300, pollInitialMs: 20, pollMaxMs: 40,
+    fetchImpl: async () => { calls += 1; throw new Error("network down"); }
+  }));
+  await new Promise((r) => setTimeout(r, 700));
+  assert.equal(mod._bridgeStatus().running, true, "still retrying after outage longer than idle window");
+  assert.ok(calls > 3, "kept retrying with backoff");
+  await mod._stopBridge();
+});
+
+test("v3.11.1 reboot survival: compose restart always + installer enables docker on boot", () => {
+  const compose = fs.readFileSync(path.join(__dirname, "..", "docker-compose.yml"), "utf8");
+  assert.ok(!compose.includes("restart: unless-stopped"), "no unless-stopped left");
+  assert.ok((compose.match(/restart: always/g) || []).length >= 2, "app+ollama restart always");
+  const installer = fs.readFileSync(path.join(__dirname, "..", "install.sh"), "utf8");
+  assert.match(installer, /systemctl enable --now docker/, "docker enabled on boot");
+});

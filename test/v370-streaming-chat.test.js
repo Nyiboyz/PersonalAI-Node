@@ -79,7 +79,7 @@ before(async () => {
 after(() => { server.closeAllConnections?.(); mock.closeAllConnections?.(); server.close(); mock.close(); });
 
 test("v3.7.0 version + sane chat config + think:false for qwen3", () => {
-  assert.equal(app.VERSION, "3.11.0");
+  assert.equal(app.VERSION, "3.11.1");
   const cfg = app._chatConfig();
   assert.equal(cfg.qwen3Think, false);
   assert.ok(cfg.numCtx >= 1024 && cfg.numCtx <= 32768);
@@ -248,7 +248,7 @@ test("UI static audit: responsive, streaming, dashboard, no overflow traps", () 
     "modal-sheet", "100dvh", "font-size:16px", "scrollbar-width:none",
     "minmax(min(260px,100%),1fr)", "minmax(min(200px,100%),1fr)",
     "overflow-x:clip", "min-height:44px", "tok/s", "closeDrawer",
-    "embeddings only — cannot chat", "VM Edition v3.11.0"
+    "embeddings only — cannot chat", "VM Edition v3.11.1"
   ]) assert.ok(html.includes(needle), `UI missing: ${needle}`);
   assert.ok(!html.includes("minmax(260px,1fr)"), "unclamped grid minmax overflows phones");
   assert.ok(!/<table[\s>]/.test(html), "tables replaced with cards for mobile");

@@ -1,6 +1,6 @@
 "use strict";
 /**
- * PersonalAI Node v3.11.0 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
+ * PersonalAI Node v3.11.1 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
  * v3.11.0: Worker-mediated model export/import (bridge jobs model_export/model_import):
  * Worker web UI Export triggers this Node to upload the model tar to the Worker in
  * 8 MB pairing-authenticated chunks — no Twingate/direct Node access needed; import
@@ -32,7 +32,7 @@ const { execFile, spawn } = require("node:child_process");
 const os = require("node:os");
 const vm = require("node:vm");
 
-const VERSION = "3.11.0";
+const VERSION = "3.11.1";
 const modelTransfer = require("./model-transfer");
 const workerModelTransfer = require("./worker-model-transfer");
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");
@@ -2908,9 +2908,45 @@ const bridge = {
   lastPollAt: null, lastPollStatus: null, lastHeartbeatAt: null,
   lastJobAt: null, lastJob: null, // {id, type, status, at}
   jobsCompleted: 0, jobsFailed: 0, jobsSkipped: 0, lastError: null,
+  resumedAt: null, restartCount: 0,
   suspend: null // {attempted, ok, status?, error?, at}
 };
 let bridgeRuntime = null;
+let bridgeResumeTimer = null;
+let bridgeManualStop = false;
+let bridgeSupervisorTimer = null;
+let bridgeSupervisorBackoffMs = 5000;
+function clearBridgeResumeWatchdog() {
+  if (bridgeResumeTimer) { clearTimeout(bridgeResumeTimer); bridgeResumeTimer = null; }
+}
+function checkBridgeResume(cfg, scheduledAt, nowMs = Date.now()) {
+  // Returns true if polling was restarted (resume detected).
+  if (bridgeManualStop || bridgeRuntime) return true;
+  const elapsed = nowMs - scheduledAt;
+  if (elapsed < cfg.resumeCheckMs + cfg.resumeJumpMs) return false;
+  bridge.resumedAt = now();
+  bridge.restartCount += 1;
+  cfg.log(`[personalai] bridge: machine resume detected (clock jumped ${Math.round(elapsed/1000)}s) — restarting polling automatically.`);
+  audit("system", "bridge.resume_restart", `${Math.round(elapsed/1000)}s`);
+  startBridge(cfg);
+  return true;
+}
+function startBridgeResumeWatchdog(cfg) {
+  // After idle-stop the machine may auto-pause (InstaBox). The process
+  // is frozen with the VM, so on resume this local timer fires very
+  // late. That wall-clock jump is our resume signal: restart polling
+  // automatically instead of staying offline forever (v3.11.1 fix).
+  // No network traffic is sent while idle-stopped, so this is not a
+  // keepalive and does not prevent auto-pause.
+  clearBridgeResumeWatchdog();
+  if (bridgeManualStop) return;
+  const scheduledAt = Date.now();
+  bridgeResumeTimer = setTimeout(() => {
+    bridgeResumeTimer = null;
+    if (!checkBridgeResume(cfg, scheduledAt)) startBridgeResumeWatchdog(cfg);
+  }, cfg.resumeCheckMs);
+  bridgeResumeTimer.unref?.();
+}
 
 function bridgeIdleMinutes() {
   // Default 10 (auto-pausing machines like InstaBox). 0 / "never" /
@@ -2945,7 +2981,12 @@ function bridgeConfig(overrides = {}) {
     idleStopMinutes,
     pollInitialMs: overrides.pollInitialMs ?? 5000,
     pollMaxMs: overrides.pollMaxMs ?? 60000,
-    heartbeatMs: overrides.heartbeatMs ?? 60000,
+    heartbeatMs: overrides.heartbeatMs ?? 30000,
+    // v3.11.1 pause/resume watchdog: local wall-clock check only
+    // (no network/keepalive). A timer firing far late = machine was
+    // paused/suspended and resumed -> restart polling.
+    resumeCheckMs: overrides.resumeCheckMs ?? 30000,
+    resumeJumpMs: overrides.resumeJumpMs ?? 90000,
     // Worker approval round-trip for "ask" tools in restricted jobs:
     // poll every 3s for up to 10 minutes (overridable for tests).
     approvalPollMs: overrides.approvalPollMs ?? 3000,
@@ -3449,11 +3490,12 @@ async function bridgeIdleStop(cfg, runtime) {
   bridge.stoppedReason = "idle";
   bridge.idleStoppedAt = now();
   bridge.idleDeadlineAt = null;
-  cfg.log(`[personalai] bridge idle for ${cfg.idleStopMinutes} min with no jobs — stopping polling so the machine can auto-pause. No keepalive is sent. Restart the app, or use Settings > Wake bridge > Restart polling, to poll again.`);
+  cfg.log(`[personalai] bridge idle for ${cfg.idleStopMinutes} min with no jobs — stopping polling so the machine can auto-pause. No keepalive is sent. Polling restarts automatically when the machine resumes, or use Settings > Wake bridge > Restart polling.`);
   audit("system", "bridge.idle_stop", `${cfg.idleStopMinutes} min`);
   saveDb();
   await bridgeHeartbeat(cfg, "idle-stopping");
   await bridgeSuspendInstabox(cfg);
+  startBridgeResumeWatchdog(cfg);
 }
 function bridgeExtractJob(data) {
   if (!data || typeof data !== "object") return null;
@@ -3480,12 +3522,19 @@ async function bridgeLoop(cfg, runtime) {
         // no job waiting
       } else {
         const data = await res.json().catch(() => null);
-        if (!res.ok) throw new Error(`Worker claim failed (${res.status})${res.status === 401 || res.status === 403 ? " — check NODE_PAIRING_SECRET matches the Worker" : ""}.`);
+        if (!res.ok) { const err = new Error(`Worker claim failed (${res.status})${res.status === 401 || res.status === 403 ? " — check NODE_PAIRING_SECRET matches the Worker" : ""}.`); err.status = res.status; throw err; }
         job = bridgeExtractJob(data);
       }
       bridge.lastError = null;
     } catch (e) {
       bridge.lastError = e.message;
+      // v3.11.1: network/Worker outage must not idle-stop the bridge
+      // permanently — pause the idle clock while polls fail (auth
+      // 401/403 is definitive config error and still idle-stops).
+      if (e.status !== 401 && e.status !== 403) {
+        runtime.idleSince = Date.now();
+        bridge.idleDeadlineAt = idleDeadlineIso(cfg, runtime.idleSince);
+      }
       cfg.warn(`[personalai] bridge poll error: ${e.message} (retrying with backoff)`);
     }
     if (runtime.stop) break;
@@ -3580,6 +3629,9 @@ async function bridgeLoop(cfg, runtime) {
 }
 function startBridge(overrides = {}) {
   if (bridgeRuntime) return bridgeStatus();
+  bridgeManualStop = false;
+  clearBridgeResumeWatchdog();
+  if (bridgeSupervisorTimer) { clearTimeout(bridgeSupervisorTimer); bridgeSupervisorTimer = null; }
   const cfg = bridgeConfig(overrides);
   if (!cfg.workerUrl || !cfg.secret) {
     if (cfg.workerUrl || cfg.secret)
@@ -3616,10 +3668,28 @@ function startBridge(overrides = {}) {
     .finally(() => {
       if (bridgeRuntime === runtime) bridgeRuntime = null;
       bridge.running = false;
+      // v3.11.1 supervisor: unexpected loop end (not idle, not manual)
+      // auto-restarts with backoff so the node never stays offline
+      // until a human restarts the app.
+      if (!bridgeManualStop && bridge.stoppedReason !== "idle" && bridge.configured) {
+        const delay = bridgeSupervisorBackoffMs;
+        bridgeSupervisorBackoffMs = Math.min(bridgeSupervisorBackoffMs * 2, 60000);
+        cfg.warn(`[personalai] bridge: restarting polling in ${Math.round(delay/1000)}s (supervisor).`);
+        bridgeSupervisorTimer = setTimeout(() => {
+          bridgeSupervisorTimer = null;
+          if (!bridgeManualStop && !bridgeRuntime) { bridge.restartCount += 1; startBridge(cfg); }
+        }, delay);
+        bridgeSupervisorTimer.unref?.();
+      } else {
+        bridgeSupervisorBackoffMs = 5000;
+      }
     });
   return bridgeStatus();
 }
 async function stopBridge() {
+  bridgeManualStop = true;
+  clearBridgeResumeWatchdog();
+  if (bridgeSupervisorTimer) { clearTimeout(bridgeSupervisorTimer); bridgeSupervisorTimer = null; }
   const runtime = bridgeRuntime;
   if (!runtime) return bridgeStatus();
   runtime.stop = true;
@@ -3629,6 +3699,7 @@ async function stopBridge() {
   return bridgeStatus();
 }
 async function restartBridge() {
+  bridgeManualStop = false;
   if (bridgeRuntime && !bridgeRuntime.stop) {
     // Already polling: user-initiated idle-clock reset from Settings.
     bridgeRuntime.idleSince = Date.now();
@@ -4519,7 +4590,7 @@ if (require.main === module) {
 module.exports = {
   createServer, VERSION,
   _setBrowserDriver: (fn) => { browserDriverOverride = fn; },
-  _db: () => db, _startBridge: startBridge, _stopBridge: stopBridge,
+  _db: () => db, _startBridge: startBridge, _stopBridge: stopBridge, _checkBridgeResume: checkBridgeResume, _bridgeConfig: bridgeConfig,
   _bridgeStatus: bridgeStatus, _executeBridgeJob: executeBridgeJob,
   // v3.3 fleet identity/declaration (test hooks)
   _nodeIdentity: () => publicNodeIdentity(),

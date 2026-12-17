@@ -89,7 +89,7 @@ carries the declaration:
   | `custom` | at least one enabled custom tool is defined |
   | `image` | image tool enabled **and** ComfyUI URL or cloud provider configured |
   | `agent_task` | always (v3.8.0 Agent Tasks); per-task `available`/`approvalRequired`/`reason` in `agentTasks` |
-  | `model_export` / `model_import` | always (v3.11.0 Worker-mediated model transfer; a missing model/disk problem fails that one job honestly) |
+  | `model_export` / `model_import` | always (v3.11.1 Worker-mediated model transfer; a missing model/disk problem fails that one job honestly) |
 
   Tools set to **never**/disabled in Settings → Tools remove the
   capability. "ask" still counts.
@@ -242,7 +242,7 @@ screenshotBase64?}` — `unavailable` is an honest completed result
 is needed (`modelUsed: null`). The same tasks run from the Node UI
 Agent Tasks page, which also shows history and local schedules.
 
-### Worker-mediated model export/import (v3.11.0, no Twingate)
+### Worker-mediated model export/import (v3.11.1, no Twingate)
 
 So the Worker web UI **Export** button works without direct/Twingate
 access to the Node, the Node declares `model_export` + `model_import`

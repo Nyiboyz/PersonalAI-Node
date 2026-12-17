@@ -14,7 +14,7 @@ services:
         #   PAI_BASE_IMAGE=mcr.microsoft.com/playwright:v1.49.0-noble, PAI_INSTALL_BROWSER=1
         BASE_IMAGE: "${PAI_BASE_IMAGE:-node:22-bookworm-slim}"
         INSTALL_BROWSER: "${PAI_INSTALL_BROWSER:-0}"
-    restart: unless-stopped
+    restart: always
     environment:
       NODE_SECRET: "${NODE_SECRET:-}"
       OLLAMA_URL: "http://ollama:11434"
@@ -128,7 +128,7 @@ services:
   ollama:
     image: ollama/ollama:latest
     container_name: personalai-ollama
-    restart: unless-stopped
+    restart: always
     # No ports published: only the app container can reach Ollama.
     volumes:
       # Models on the big/data partition via bind mount (see app above).
@@ -153,7 +153,7 @@ services:
     image: yanwk/comfyui-boot:latest
     container_name: personalai-comfyui
     profiles: ["comfyui"]
-    restart: unless-stopped
+    restart: always
     volumes:
       - comfyui-data:/root
     # GPU strongly recommended — uncomment the deploy block from ollama.
@@ -173,7 +173,7 @@ services:
       TS_STATE_DIR: "/var/lib/tailscale"
     volumes:
       - tailscale-data:/var/lib/tailscale
-    restart: unless-stopped
+    restart: always
 
   # Twingate connector — profile "twingate" (use where Tailscale is unavailable).
   # In Twingate Admin: create Remote Network + Connector (Docker), copy tokens
@@ -188,7 +188,7 @@ services:
       TWINGATE_ACCESS_TOKEN: "${TWINGATE_ACCESS_TOKEN:-}"
       TWINGATE_REFRESH_TOKEN: "${TWINGATE_REFRESH_TOKEN:-}"
       TWINGATE_LABEL_HOSTNAME: "personalai-node"
-    restart: unless-stopped
+    restart: always
     sysctls:
       net.ipv4.ping_group_range: "0 2147483647"
 
@@ -202,7 +202,7 @@ services:
     image: mcr.microsoft.com/playwright:v1.49.0-noble
     container_name: personalai-browser
     profiles: ["browser"]
-    restart: unless-stopped
+    restart: always
     command: ["npx","-y","playwright@1.49.0","run-server","--port","3000","--host","0.0.0.0"]
     # No published port: only the app container can reach it.
     mem_limit: 2g
