@@ -17,6 +17,11 @@ VPS, home server):
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Nyiboyz/PersonalAI-Node/main/install.sh | bash
 ```
+Update
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Nyiboyz/PersonalAI-Node/main/install.sh | bash -s -- --update
+```
 
 The wizard asks for:
 
