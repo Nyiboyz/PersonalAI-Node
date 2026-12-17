@@ -250,6 +250,25 @@ From the install folder:
 ./install.sh --uninstall --purge  # deletes data dir after confirmation
 ```
 
+**v3.11.2 auto-recovery:** `--update` FIRST git-pulls its own repo and
+re-execs the new installer if the version changed — before disk checks
+or build (dirty tree / `PAI_NO_PULL=1` / non-git folder: warns in one
+line and continues with the current installer, edits protected). If
+the Docker partition is nearly full (<5GB free, or <15% free and
+<10GB) and `/data` has >=10GB free on a different filesystem, the
+installer itself moves Docker's data-root to `/data/docker` in the
+same run: build-cache prune only + recheck first (never volume
+prune), stop Docker, `rsync -a` merge (no `--delete`, old copy kept),
+timestamped `daemon.json` backup + merged `data-root` (existing keys
+preserved, JSON validated), start, verify `docker info`, rollback on
+failure — then the update continues. One command total. Consent:
+InstaBox kind default yes, interactive prompt default Yes (15s),
+non-interactive needs `PAI_AUTO_DOCKER_MOVE=1` (`=0` never).
+Preview the plan with `PAI_DOCKER_MOVE_DRYRUN=1`. Models/data bind
+mounts are never touched. If your local installer is too old to
+self-pull, fetch the new one directly (still one command):
+`curl -fsSL https://raw.githubusercontent.com/Nyiboyz/PersonalAI-Node/main/install.sh | bash -s -- --update`
+
 Update preserves `.env` and data. Since v3.5, app data and Ollama models
 are **bind mounts** under `PAI_DATA_DIR` (installer picks the largest
 writable partition, e.g. `/data/...`) — not named Docker volumes on the
@@ -308,7 +327,9 @@ cd ~/personalai-node
 ./install.sh                 # re-run: slim default, data preserved
 ```
 
-Still full? Move Docker's data-root to `/data/docker` — step-by-step in
+Still full? Since v3.11.2 the installer moves Docker's data-root to
+`/data/docker` itself during `--update`/install (see above) — just
+re-run the one update command. Manual step-by-step + rollback:
 [docs/DISK-FULL-FIX.md](docs/DISK-FULL-FIX.md).
 Never run `docker volume prune` — that can delete your chats/models
 (old named volumes until migrated and verified).

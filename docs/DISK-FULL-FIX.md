@@ -30,6 +30,45 @@ small `/tmp`.
    progress; on a no-space failure it **auto-retries slim** once.
 5. Disk is logged before/after the build.
 
+## v3.11.2: installer auto-recovery (no manual surgery)
+
+Live case 2026-12-17: InstaBox root 16G, 91% full, 1.4G free, Docker
+root `/var/lib/docker` on root, `/data` 20G with 14G free, app/model
+bind mounts already on `/data`. The old installer stopped on the disk
+check and the owner was handed multi-step terminal commands. Fixed:
+
+1. `bash install.sh --update` (or the curl one-liner with
+   `| bash -s -- --update` if the local installer is too old to
+   self-pull) FIRST git-pulls the repo and re-execs the new installer
+   before any disk check/build. Dirty tree, `PAI_NO_PULL=1`, or a
+   non-git folder: one clear warning, local edits protected, current
+   installer continues.
+2. Before building, if the Docker partition has <5GB free (or <15%
+   free and <10GB) and `/data` has >=10GB free on a different
+   filesystem, the installer moves Docker itself, same run:
+   build-cache prune only + recheck (never volume prune) → stop
+   Docker → `rsync -a /var/lib/docker/ /data/docker/` (merge, never
+   `--delete`, old copy kept) → timestamped `daemon.json` backup +
+   merged `"data-root": "/data/docker"` (existing keys preserved,
+   JSON validated with python3/jq) → start Docker → verify
+   `docker info` root → on failure restore the backup, restart,
+   clear error. Then install/update continues — one command total.
+3. Consent: InstaBox kind defaults yes; interactive prompt defaults
+   Yes with a 15s timeout; non-interactive needs
+   `PAI_AUTO_DOCKER_MOVE=1`; `PAI_AUTO_DOCKER_MOVE=0` never moves.
+   `PAI_DOCKER_MOVE_DRYRUN=1` prints the plan and changes nothing.
+   A sudo password prompt may appear — that is the only input.
+4. Models/chats (bind mounts under `PAI_DATA_DIR`) are not touched.
+   The old `/var/lib/docker` copy is kept, not deleted: after the app
+   and models verify on `/data/docker`, remove the old copy manually
+   to reclaim the small partition (stop Docker first, confirm
+   `docker info` shows `/data/docker`, then delete the old root).
+
+Rollback: restore the timestamped `/etc/docker/daemon.json.bak.*`
+over `/etc/docker/daemon.json`, restart Docker, verify
+`docker info | grep -i "docker root"` shows the old root. Nothing was
+deleted, so the old root is intact.
+
 ## Recovery on a machine that already failed
 
 ```bash

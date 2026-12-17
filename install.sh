@@ -20,20 +20,34 @@
 #     Docker partition, which filled during model pull, live 2026-12-16)
 #   PAI_NO_PULL=1 never git pull (protects local edits, e.g. a sed fix,
 #     from being overwritten by an older GitHub copy)
+#   v3.11.2 auto-recovery: --update FIRST git-pulls its own repo and
+#     re-execs the new installer before disk checks/build. If the Docker
+#     partition is nearly full (<5GB free, or <15% free and <10GB) and
+#     /data has >=10GB free on a different filesystem, the installer
+#     itself moves Docker's data-root to /data/docker in the same run
+#     (build-cache prune first, rsync merge, daemon.json merge+backup,
+#     verify, rollback on failure; models/data bind mounts untouched,
+#     old /var/lib/docker copy kept). One command total.
+#   PAI_AUTO_DOCKER_MOVE=1 move without asking (InstaBox kind: default
+#     yes; interactive: prompt default Yes, 15s timeout; =0 never move)
+#   PAI_DOCKER_MOVE_DRYRUN=1 print the relocation plan, change nothing
+#   PAI_DOCKER_TARGET_ROOT=/data/docker (override target)
 set -uo pipefail
-VERSION="3.11.0"
+VERSION="3.11.2"
 REPO="${PAI_REPO:-https://github.com/Nyiboyz/PersonalAI-Node.git}"
 BRANCH="${PAI_BRANCH:-main}"
 INSTALL_DIR="${PAI_DIR:-$HOME/personalai-node}"
 DRY_RUN=0; ACTION="install"; PURGE=0; SELF_TEST=0
 NO_PULL="${PAI_NO_PULL:-0}"
 NONINTERACTIVE="${PAI_NONINTERACTIVE:-0}"
+ORIGINAL_ARGS=("$@")
+SELF_PULL_DONE=0
 for a in "$@"; do case "$a" in
   --dry-run) DRY_RUN=1;; --update) ACTION="update";;
   --uninstall) ACTION="uninstall";; --purge) PURGE=1;;
   --no-pull) NO_PULL=1;; --self-test) SELF_TEST=1;;
   --non-interactive|-y) NONINTERACTIVE=1;;
-  --help|-h) echo "PersonalAI Node installer $VERSION"; sed -n '2,12p' "$0" 2>/dev/null; exit 0;;
+  --help|-h) echo "PersonalAI Node installer $VERSION"; sed -n '2,30p' "$0" 2>/dev/null; exit 0;;
   *) echo "Unknown option: $a (try --help)"; exit 2;;
 esac; done
 [ ! -t 0 ] && [ "$NONINTERACTIVE" != "1" ] && [ -z "${PAI_MODELS:-}" ] && true # curl|bash: stdin is script; prompts use /dev/tty
@@ -154,7 +168,7 @@ slugify(){ echo "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g;s/--*/
 # Root cause of "no space left" on 60GB+ machines: Docker's data-root
 # (/var/lib/docker or /var/lib/containerd) sits on a small root partition
 # while the big space is on /data or /home. Always check THAT partition.
-DOCKER_ROOT=""; DOCKER_FREE_GB=-1; DOCKER_INODE_PCT=-1
+DOCKER_ROOT=""; DOCKER_FREE_GB=-1; DOCKER_INODE_PCT=-1; DOCKER_FREE_PCT=-1
 free_gb_of(){ df -Pk "$1" 2>/dev/null | awk 'NR==2{printf "%d",$4/1048576}'; }
 disk_report(){
   say "💾 Disk layout (df -h):"; df -h 2>/dev/null | sed 's/^/   /'
@@ -171,13 +185,247 @@ docker_disk_check(){
   DOCKER_INODE_PCT=$(df -Pi "$DOCKER_ROOT" 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print $5}')
   [ -z "$DOCKER_INODE_PCT" ] && DOCKER_INODE_PCT=$(df -Pi / 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print $5}')
   [ -z "$DOCKER_INODE_PCT" ] && DOCKER_INODE_PCT=-1
-  say "🐳 Docker root: $DOCKER_ROOT — free on that partition: ${DOCKER_FREE_GB}GB, inodes used: ${DOCKER_INODE_PCT}%"
+  if [ -n "${PAI_DOCKER_FREE_PCT:-}" ]; then DOCKER_FREE_PCT="$PAI_DOCKER_FREE_PCT"
+  else local _used; _used=$(df -Pk "$DOCKER_ROOT" 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print $5}')
+    [ -z "$_used" ] && _used=$(df -Pk / 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print $5}')
+    if [ -n "$_used" ]; then DOCKER_FREE_PCT=$((100-_used)); else DOCKER_FREE_PCT=-1; fi; fi
+  say "🐳 Docker root: $DOCKER_ROOT — free on that partition: ${DOCKER_FREE_GB}GB (${DOCKER_FREE_PCT}% free), inodes used: ${DOCKER_INODE_PCT}%"
   if [ "$DOCKER_INODE_PCT" -ge 90 ] 2>/dev/null; then
     warn "Inodes ${DOCKER_INODE_PCT}% used on Docker partition — builds can fail 'no space' with GB free. Prune build cache: docker builder prune -af"
   fi
   if [ "$DOCKER_FREE_GB" -ge 0 ] && [ "$DOCKER_FREE_GB" -lt 15 ]; then
-    warn "Docker partition ${DOCKER_FREE_GB}GB free (<15GB) — slim build used; if build fails 'no space': docker builder prune -af (details docs/DISK-FULL-FIX.md). Continuing…"
+    warn "Docker partition ${DOCKER_FREE_GB}GB free (<15GB) — slim build used; v3.11.2 auto-move check runs before build (docs/DISK-FULL-FIX.md). Continuing…"
   fi
+}
+
+
+# ---------- v3.11.2 auto-recovery: Docker data-root relocation ----------
+# Live case 2026-12-17: InstaBox root 16G, 91% full, 1.4G free, Docker
+# root /var/lib/docker on root, /data 20G with 14G free, app/model bind
+# mounts already on /data. The old installer just stopped and the owner
+# was handed multi-step terminal surgery. Now the installer itself, in
+# the SAME run: prunes build cache only and rechecks, then (with consent
+# rules below) stops Docker, rsync-merges the old root to /data/docker
+# (never --delete, old copy kept), merges "data-root" into daemon.json
+# (backup + JSON validation, existing keys preserved), starts Docker,
+# verifies `docker info`, and rolls daemon.json back if verify fails.
+# NEVER volume prune, never deletes models/data.
+DOCKER_TARGET_ROOT=""; DOCKER_TARGET_FREE_GB=-1
+DOCKER_TARGET_MOUNT=""; DOCKER_MOUNT=""; DOCKER_MOVE_TRIED=0
+daemon_json_path(){ echo "${PAI_DAEMON_JSON:-/etc/docker/daemon.json}"; }
+merge_daemon_json(){ # $1 src (may not exist) $2 dst $3 data-root
+  local src="$1" dst="$2" root="$3" tmp; tmp="$(mktemp)" || return 1
+  if have python3; then
+    PAI_MERGE_SRC="$src" PAI_MERGE_DST="$tmp" PAI_MERGE_ROOT="$root" python3 - <<'PYEOF'
+import json, os, sys
+src, dst, root = os.environ["PAI_MERGE_SRC"], os.environ["PAI_MERGE_DST"], os.environ["PAI_MERGE_ROOT"]
+cfg = {}
+if os.path.exists(src) and os.path.getsize(src) > 0:
+    with open(src) as f: cfg = json.load(f)   # invalid JSON -> fail, dst untouched
+    if not isinstance(cfg, dict): sys.exit("daemon.json is not a JSON object")
+cfg["data-root"] = root
+cfg.setdefault("log-driver", "json-file")
+cfg.setdefault("log-opts", {"max-size": "10m", "max-file": "3"})
+with open(dst, "w") as f: json.dump(cfg, f, indent=2); f.write("\n")
+with open(dst) as f: json.load(f)             # validate what we wrote
+PYEOF
+    [ $? -eq 0 ] || { rm -f "$tmp"; return 1; }
+  elif have jq; then
+    if [ -f "$src" ] && [ -s "$src" ]; then
+      jq --arg root "$root" 'if type!="object" then error("not an object") else ."data-root"=$root
+        | ."log-driver"=(."log-driver"//"json-file")
+        | ."log-opts"=(."log-opts"//{"max-size":"10m","max-file":"3"}) end' "$src" > "$tmp" \
+        || { rm -f "$tmp"; return 1; }
+    else
+      jq -n --arg root "$root" '{"data-root":$root,"log-driver":"json-file",
+        "log-opts":{"max-size":"10m","max-file":"3"}}' > "$tmp" || { rm -f "$tmp"; return 1; }
+    fi
+    jq -e . "$tmp" >/dev/null || { rm -f "$tmp"; return 1; }
+  else
+    warn "Need python3 or jq to merge daemon.json safely — cannot auto-move Docker."
+    rm -f "$tmp"; return 1
+  fi
+  mv "$tmp" "$dst"
+}
+compute_docker_move_target(){
+  DOCKER_TARGET_ROOT="${PAI_DOCKER_TARGET_ROOT:-/data/docker}"
+  local anc; anc="$(writable_ancestor "$(dirname "$DOCKER_TARGET_ROOT")")"
+  [ -z "$anc" ] && anc="$(dirname "$DOCKER_TARGET_ROOT")"
+  if [ -n "${PAI_DOCKER_TARGET_FREE_GB:-}" ]; then DOCKER_TARGET_FREE_GB="$PAI_DOCKER_TARGET_FREE_GB"
+  elif [ -d "$anc" ]; then DOCKER_TARGET_FREE_GB="$(free_gb_of "$anc")"; else DOCKER_TARGET_FREE_GB=-1; fi
+  [ -z "$DOCKER_TARGET_FREE_GB" ] && DOCKER_TARGET_FREE_GB=-1
+  DOCKER_TARGET_MOUNT="${PAI_DOCKER_TARGET_MOUNT:-}"
+  [ -z "$DOCKER_TARGET_MOUNT" ] && [ -d "$anc" ] && DOCKER_TARGET_MOUNT="$(mount_of "$anc")"
+  DOCKER_MOUNT="${PAI_DOCKER_MOUNT:-}"
+  if [ -z "$DOCKER_MOUNT" ]; then
+    if [ -d "$DOCKER_ROOT" ]; then DOCKER_MOUNT="$(mount_of "$DOCKER_ROOT")"
+    else DOCKER_MOUNT="$(mount_of /)"; fi
+  fi
+}
+docker_move_decision(){ # echoes reason; rc 0 = move, 1 = do not move
+  compute_docker_move_target
+  local cur="${DOCKER_ROOT%/}" tgt="${DOCKER_TARGET_ROOT%/}"
+  if [ "$cur" = "$tgt" ]; then echo "already on $tgt"; return 1; fi
+  if [ "$DOCKER_FREE_GB" -lt 0 ] 2>/dev/null; then echo "docker free space unknown"; return 1; fi
+  local trigger=0
+  [ "$DOCKER_FREE_GB" -lt 5 ] && trigger=1
+  if [ "$DOCKER_FREE_GB" -lt 10 ] && [ "$DOCKER_FREE_PCT" -ge 0 ] 2>/dev/null \
+     && [ "$DOCKER_FREE_PCT" -lt 15 ]; then trigger=1; fi
+  if [ "$trigger" != 1 ]; then
+    echo "docker partition has ${DOCKER_FREE_GB}GB free — no move needed"; return 1; fi
+  if [ "$DOCKER_TARGET_FREE_GB" -lt 10 ] 2>/dev/null; then
+    echo "docker partition nearly full (${DOCKER_FREE_GB}GB free) but $DOCKER_TARGET_ROOT has only ${DOCKER_TARGET_FREE_GB}GB free (<10GB) — cannot auto-move"; return 1; fi
+  if [ -n "$DOCKER_MOUNT" ] && [ "$DOCKER_MOUNT" = "$DOCKER_TARGET_MOUNT" ]; then
+    echo "docker root and $DOCKER_TARGET_ROOT are on the same filesystem ($DOCKER_MOUNT) — moving would not help"; return 1; fi
+  echo "docker partition nearly full (${DOCKER_FREE_GB}GB free, ${DOCKER_FREE_PCT}% free); $DOCKER_TARGET_ROOT has ${DOCKER_TARGET_FREE_GB}GB free on ${DOCKER_TARGET_MOUNT:-another filesystem}"
+  return 0
+}
+node_kind_known(){ # env, wizard var, or existing .env — for consent default
+  local k="${PAI_NODE_KIND:-${NODE_KIND:-}}"
+  if [ -z "$k" ]; then local d
+    for d in "$INSTALL_DIR" "$(cd "$(dirname "$0")" 2>/dev/null && pwd)"; do
+      if [ -n "$d" ] && [ -f "$d/.env" ]; then
+        k="$(grep -E '^NODE_KIND=' "$d/.env" 2>/dev/null | head -1 | cut -d= -f2-)"; [ -n "$k" ] && break; fi
+    done; fi
+  echo "$k"
+}
+docker_move_plan(){
+  say "🐳 Docker auto-move plan (v3.11.2):"
+  say "   1. docker builder prune -af        # build cache ONLY, then recheck (never volume prune)"
+  say "   2. stop docker (systemctl)"
+  say "   3. rsync -a $DOCKER_ROOT/ $DOCKER_TARGET_ROOT/   # merge, no --delete, old copy kept"
+  say "   4. backup $(daemon_json_path) (timestamped), merge \"data-root\": \"$DOCKER_TARGET_ROOT\" (existing keys preserved, JSON validated)"
+  say "   5. start docker, verify docker info root = $DOCKER_TARGET_ROOT"
+  say "   6. verify failed -> restore daemon.json backup, restart docker, clear error"
+  say "   Models/data bind mounts are not touched."
+}
+maybe_relocate_docker(){
+  [ "$DOCKER_MOVE_TRIED" = 1 ] && return 0
+  DOCKER_MOVE_TRIED=1
+  [ -z "$DOCKER_ROOT" ] && docker_disk_check
+  compute_docker_move_target   # in parent shell: decision runs in a subshell
+  local reason; reason="$(docker_move_decision)"; local rc=$?
+  if [ "$rc" != 0 ]; then
+    case "$reason" in *"cannot auto-move"*|*"same filesystem"*) warn "$reason.";;
+      *) say "🐳 Docker data-root: $reason.";; esac
+    return 0
+  fi
+  say "🐳 $reason — installer can move Docker itself, same run, data preserved."
+  if [ "${PAI_DOCKER_MOVE_DRYRUN:-0}" = 1 ] || [ "$DRY_RUN" = 1 ]; then
+    docker_move_plan; say "[dry-run] relocation not performed."; return 0; fi
+  # consent: explicit env wins; InstaBox default yes; interactive prompt
+  # default Yes with timeout; non-interactive otherwise needs the env.
+  local kind; kind="$(node_kind_known)"
+  if [ "${PAI_AUTO_DOCKER_MOVE:-}" = 0 ]; then
+    warn "PAI_AUTO_DOCKER_MOVE=0 — not moving Docker. Free space or move data-root manually (docs/DISK-FULL-FIX.md)."; return 0
+  elif [ "${PAI_AUTO_DOCKER_MOVE:-}" = 1 ] || [ "$kind" = instabox ]; then
+    say "   Auto-move approved (${PAI_AUTO_DOCKER_MOVE:+PAI_AUTO_DOCKER_MOVE=1}${kind:+ kind=$kind})."
+  elif [ "$NONINTERACTIVE" = 1 ]; then
+    warn "Non-interactive: set PAI_AUTO_DOCKER_MOVE=1 to let the installer move Docker to $DOCKER_TARGET_ROOT, then re-run the same command."; return 0
+  elif ! ask_yes_timeout "Move Docker data-root $DOCKER_ROOT -> $DOCKER_TARGET_ROOT now (data preserved, old copy kept)?" y 15; then
+    warn "Docker move declined — build may fail 'no space left'. Re-run and accept, or see docs/DISK-FULL-FIX.md."; return 0
+  fi
+  if [ "$(id -u)" -ne 0 ] && ! have sudo; then
+    warn "Cannot move Docker: need root or sudo (systemctl/rsync/daemon.json). Re-run as root or with sudo available."; return 1; fi
+  have docker || { warn "Docker not installed yet — relocation skipped."; return 0; }
+  # 1) build cache only, then recheck — maybe that alone is enough
+  say "🧹 Pruning Docker build cache only (volumes/models untouched)…"
+  docker builder prune -af >/dev/null 2>&1 || true
+  if [ -z "${PAI_DOCKER_FREE_GB:-}" ]; then docker_disk_check; fi
+  compute_docker_move_target
+  reason="$(docker_move_decision)"; rc=$?
+  if [ "$rc" != 0 ]; then say "✅ Cache prune recovered enough space — $reason. No move needed."; return 0; fi
+  case "$DOCKER_TARGET_ROOT" in ""|/|/var/lib/docker)
+    warn "Unsafe Docker target '$DOCKER_TARGET_ROOT' — aborting relocation, nothing changed."; return 1;; esac
+  docker_move_plan
+  local daemon backup="" merged; daemon="$(daemon_json_path)"; merged="$(mktemp)"
+  # pre-merge + validate BEFORE stopping Docker
+  if ! merge_daemon_json "$daemon" "$merged" "$DOCKER_TARGET_ROOT"; then
+    rm -f "$merged"; warn "daemon.json merge failed (invalid JSON?) — Docker untouched. Fix $daemon, re-run same command."; return 1; fi
+  say "⏹️  Stopping Docker…"
+  if have systemctl; then $SUDO systemctl stop docker.socket docker 2>/dev/null || $SUDO systemctl stop docker || {
+      rm -f "$merged"; warn "Could not stop Docker — nothing changed."; return 1; }
+  elif have service; then $SUDO service docker stop || { rm -f "$merged"; warn "Could not stop Docker — nothing changed."; return 1; }
+  else rm -f "$merged"; warn "No systemctl/service — cannot safely move Docker automatically."; return 1; fi
+  say "📦 Copying $DOCKER_ROOT/ -> $DOCKER_TARGET_ROOT/ (merge, old copy kept)…"
+  $SUDO mkdir -p "$DOCKER_TARGET_ROOT" || { rm -f "$merged"; $SUDO systemctl start docker 2>/dev/null || true; warn "Cannot create $DOCKER_TARGET_ROOT — Docker restarted, nothing changed."; return 1; }
+  if [ -d "$DOCKER_ROOT" ]; then
+    if have rsync; then $SUDO rsync -a "$DOCKER_ROOT/" "$DOCKER_TARGET_ROOT/"
+    else warn "rsync missing — using cp -a merge instead."; $SUDO cp -a "$DOCKER_ROOT/." "$DOCKER_TARGET_ROOT/"; fi
+    if [ $? -ne 0 ]; then
+      rm -f "$merged"; $SUDO systemctl start docker 2>/dev/null || $SUDO service docker start 2>/dev/null || true
+      warn "Copy to $DOCKER_TARGET_ROOT failed — daemon.json untouched, Docker restarted on old root. Check space/permissions, re-run same command."; return 1; fi
+  fi
+  if [ -f "$daemon" ]; then backup="$daemon.bak.$(date +%Y%m%d%H%M%S)"
+    $SUDO cp -a "$daemon" "$backup" && say "   daemon.json backup: $backup"; fi
+  $SUDO mkdir -p "$(dirname "$daemon")"
+  if ! $SUDO cp "$merged" "$daemon"; then
+    rm -f "$merged"; $SUDO systemctl start docker 2>/dev/null || true
+    warn "Could not write $daemon — Docker restarted on old root."; return 1; fi
+  rm -f "$merged"
+  say "▶️  Starting Docker on $DOCKER_TARGET_ROOT…"
+  $SUDO systemctl start docker 2>/dev/null || $SUDO service docker start 2>/dev/null || true
+  local i new_root=""
+  for i in $(seq 1 30); do
+    new_root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
+    [ -n "$new_root" ] && break; sleep 2; done
+  if [ "${new_root%/}" != "${DOCKER_TARGET_ROOT%/}" ]; then
+    warn "Verify failed: docker root is '${new_root:-unreachable}', expected $DOCKER_TARGET_ROOT — rolling back daemon.json."
+    if [ -n "$backup" ] && [ -f "$backup" ]; then $SUDO cp -a "$backup" "$daemon"
+    else $SUDO rm -f "$daemon"; fi
+    $SUDO systemctl restart docker 2>/dev/null || $SUDO service docker restart 2>/dev/null || true
+    warn "Rolled back to old Docker root $DOCKER_ROOT (copy at $DOCKER_TARGET_ROOT kept, nothing deleted). See: systemctl status docker; journalctl -u docker -n 50"
+    return 1
+  fi
+  DOCKER_ROOT="$DOCKER_TARGET_ROOT"; unset PAI_DOCKER_FREE_GB PAI_DOCKER_FREE_PCT
+  docker_disk_check
+  say "✅ Docker moved: root is now $DOCKER_ROOT (${DOCKER_FREE_GB}GB free). Continuing install/update in the same run."
+  say "   Old copy kept at the previous root (not deleted). After verifying the app/models, it can be removed manually to reclaim the small partition — docs/DISK-FULL-FIX.md."
+  [ -d /var/lib/containerd ] && say "   Note: /var/lib/containerd also exists (containerd snapshotter) — if the small partition stays full, see docs/DISK-FULL-FIX.md."
+  return 0
+}
+
+# ---------- v3.11.2: --update self-pulls FIRST, then re-execs ----------
+# Old behaviour: fetch_code() returned early for a local folder, so
+# `bash install.sh --update` in ~/personalai-node ran the OLD installer
+# forever (live: 3.5.0-bind-data stopping on disk checks, never seeing
+# newer fixes). Now --update pulls its repo before preflight/disk/build
+# and re-execs the new installer if the version changed.
+installer_version_of(){ grep -m1 '^VERSION=' "$1" 2>/dev/null | cut -d'"' -f2; }
+self_update_first(){
+  [ "$ACTION" = update ] || return 0
+  [ "${PAI_SELF_UPDATED:-0}" = 1 ] && return 0
+  if [ "$NO_PULL" = 1 ]; then
+    warn "PAI_NO_PULL=1 / --no-pull: skipping self-pull, continuing with installer $VERSION."; return 0; fi
+  local script_dir cand=""
+  script_dir="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+  if [ -n "$script_dir" ] && [ -f "$script_dir/docker-compose.yml" ] && [ -d "$script_dir/.git" ]; then cand="$script_dir"
+  elif [ -d "$INSTALL_DIR/.git" ]; then cand="$INSTALL_DIR"
+  elif [ -n "$script_dir" ] && [ -f "$script_dir/docker-compose.yml" ]; then cand="$script_dir"
+  else cand="$INSTALL_DIR"; fi
+  if [ ! -d "$cand/.git" ]; then
+    say "ℹ️  Not a git checkout ($cand) — skipping self-pull, continuing with installer $VERSION."; return 0; fi
+  if ! have git; then warn "git not installed — skipping self-pull, continuing with installer $VERSION."; return 0; fi
+  if [ "$DRY_RUN" = 1 ]; then
+    say "[dry-run] self-update: git -C $cand pull --ff-only, re-exec new installer if version changed (before disk checks)"; return 0; fi
+  if [ -n "$(git -C "$cand" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    warn "Local changes in $cand — NOT pulling, your edits are protected. Continuing with installer $VERSION (old code)."
+    git -C "$cand" status --short --untracked-files=no 2>/dev/null | sed 's/^/   /'
+    say "   To get the new installer: commit/stash those changes, then re-run the same --update command."
+    return 0; fi
+  local old_ver; old_ver="$(installer_version_of "$cand/install.sh")"
+  say "⬇️  Self-update first: git pull in $cand (installer ${old_ver:-$VERSION})…"
+  if ! git -C "$cand" pull --ff-only; then
+    warn "git pull failed — continuing with installer $VERSION. Check network/repo access, then re-run the same command."; return 0; fi
+  SELF_PULL_DONE=1; INSTALL_DIR="$cand"
+  local new_ver; new_ver="$(installer_version_of "$cand/install.sh")"
+  # Re-exec when the pulled installer is a different version, or when we
+  # were piped via curl (no installer file of our own on disk).
+  if [ -n "$new_ver" ] && { [ "$new_ver" != "$VERSION" ] || [ ! -f "$0" ]; }; then
+    say "🔄 New installer $new_ver pulled — re-running it now (same command, nothing else to do)…"
+    PAI_SELF_UPDATED=1 exec bash "$cand/install.sh" "${ORIGINAL_ARGS[@]}"
+  fi
+  say "✅ Installer already current ($VERSION)."
 }
 
 
@@ -243,7 +491,13 @@ preflight(){
   [ "$RAM_GB" -lt 4 ] && warn "RAM <4GB: use cloud models only, or qwen3:1.7b."
   [ "$DISK_GB" -lt 15 ] && warn "Free disk <15GB: models + Docker images may not fit."
   if [ "$DISK_GB" -lt 6 ] && [ "$DRY_RUN" != 1 ] && [ "${PAI_FORCE:-0}" != 1 ]; then
-    die "Only ${DISK_GB}GB free disk — not enough for Docker + Ollama + a model. Free space first: df -h ; docker system prune -af ; then re-run (or PAI_FORCE=1 to override)."
+    compute_docker_move_target
+    local _reason; _reason="$(docker_move_decision)"
+    if [ $? -eq 0 ]; then
+      warn "Only ${DISK_GB}GB free on home partition, but Docker can auto-move: $_reason. Continuing — relocation runs before build."
+    else
+      die "Only ${DISK_GB}GB free disk — not enough for Docker + Ollama + a model. Free space first: df -h ; docker builder prune -af ; then re-run (or PAI_FORCE=1 to override)."
+    fi
   fi
   [ "$(id -u)" -ne 0 ] && ! have sudo && die "Need root or sudo to install Docker."
   case "$ARCH" in aarch64|arm64) say "   ARM detected (Oracle Ampere OK — Ollama + app support ARM).";; esac
@@ -289,6 +543,10 @@ offer_swap(){
 fetch_code(){
   if [ -f "$(dirname "$0")/docker-compose.yml" ] && [ -f "$(dirname "$0")/src/server.js" ]; then
     INSTALL_DIR="$(cd "$(dirname "$0")" && pwd)"; say "📁 Using local node folder: $INSTALL_DIR"; return; fi
+  if [ -f "$INSTALL_DIR/docker-compose.yml" ] && [ ! -d "$INSTALL_DIR/.git" ]; then
+    say "📁 Using existing node folder (not a git checkout): $INSTALL_DIR"; return; fi
+  if [ "$SELF_PULL_DONE" = 1 ] && [ -f "$INSTALL_DIR/docker-compose.yml" ]; then
+    say "📁 Node folder (already self-pulled): $INSTALL_DIR"; return; fi
   if [ -d "$INSTALL_DIR/.git" ]; then
     if [ "$NO_PULL" = 1 ]; then
       warn "PAI_NO_PULL=1 / --no-pull: skipping git pull in $INSTALL_DIR (local code kept as-is)."
@@ -356,6 +614,9 @@ choose_build_mode(){
   fi
 }
 check_disk_for_build(){
+  # v3.11.2: if the Docker partition is nearly full and a big partition
+  # exists, move Docker there first (same run), then judge the budgets.
+  maybe_relocate_docker || true
   # Two partitions, two budgets (v3.5 bind mounts):
   #  - Docker partition: images + build cache (Ollama image ~3GB, app
   #    slim ~1 / full ~5 incl. cache, +1GB headroom). NO models here.
@@ -369,8 +630,8 @@ check_disk_for_build(){
   local fail=0
   if [ "$DOCKER_FREE_GB" -ge 0 ] && [ "$DOCKER_FREE_GB" -lt "$docker_need" ]; then
     warn "Docker partition too small for images (${DOCKER_FREE_GB}GB free < ${docker_need}GB)."
-    say "   Recover: docker builder prune -af && docker image prune -af  # cache/images only, keeps data"
-    say "   Or move Docker data-root to /data/docker (docs/DISK-FULL-FIX.md)."
+    say "   Recover: docker builder prune -af  # build cache only, keeps data/models"
+    say "   Auto-move to /data/docker needs /data >=10GB free + consent (PAI_AUTO_DOCKER_MOVE=1) — docs/DISK-FULL-FIX.md."
     fail=1
   fi
   if [ "$DATA_FREE_GB" -ge 0 ] && [ "$DATA_FREE_GB" -lt "$data_need" ]; then
@@ -662,6 +923,7 @@ do_uninstall(){
 main(){
   say "=== PersonalAI Node installer $VERSION ==="
   [ "$SELF_TEST" = 1 ] && { self_test; return $?; }
+  self_update_first   # --update: pull + re-exec BEFORE disk checks/build
   preflight
   [ "$ACTION" = uninstall ] && { do_uninstall; return; }
   install_deps; offer_swap; fetch_code

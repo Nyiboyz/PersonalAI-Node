@@ -1,6 +1,8 @@
 "use strict";
 /**
- * PersonalAI Node v3.11.1 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
+ * PersonalAI Node v3.11.2 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
+ * v3.11.2: installer auto-recovery (self-pull --update + Docker
+ *   data-root auto-move to /data/docker); app behaviour unchanged.
  * v3.11.0: Worker-mediated model export/import (bridge jobs model_export/model_import):
  * Worker web UI Export triggers this Node to upload the model tar to the Worker in
  * 8 MB pairing-authenticated chunks — no Twingate/direct Node access needed; import
@@ -32,7 +34,7 @@ const { execFile, spawn } = require("node:child_process");
 const os = require("node:os");
 const vm = require("node:vm");
 
-const VERSION = "3.11.1";
+const VERSION = "3.11.2";
 const modelTransfer = require("./model-transfer");
 const workerModelTransfer = require("./worker-model-transfer");
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");

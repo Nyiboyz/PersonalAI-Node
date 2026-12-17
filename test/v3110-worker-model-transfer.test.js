@@ -253,7 +253,7 @@ test("bridge jobs model_export/model_import: capabilities, execution, audit, hea
   delete process.env.WORKER_URL;
   delete process.env.NODE_PAIRING_SECRET;
   const app = require("../src/server.js");
-  assert.equal(app.VERSION, "3.11.1");
+  assert.equal(app.VERSION, "3.11.2");
   const caps = app._nodeCapabilities({ localModels: [], cloudProviders: [], browser: false });
   assert.ok(caps.includes("model_export") && caps.includes("model_import"), "capabilities declared");
   // Routing double-check: export job is for this node even though the
@@ -269,7 +269,7 @@ test("bridge jobs model_export/model_import: capabilities, execution, audit, hea
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   try {
     const health = await (await fetch(`http://127.0.0.1:${server.address().port}/health`)).json();
-    assert.deepEqual(health, { ok: true, service: "personalai-node", version: "3.11.1" });
+    assert.deepEqual(health, { ok: true, service: "personalai-node", version: "3.11.2" });
 
     const uploaded = new Map();
     let completeBody = null;
