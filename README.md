@@ -26,8 +26,12 @@ The wizard asks for:
   standalone mode without Fleet)
 - web UI access: localhost, trusted LAN, Twingate, or Tailscale
 - optional Telegram delivery
-- local models from an efficiency table, custom Ollama model, custom
-  Hugging Face GGUF URL, or cloud-only
+- **Download model now? [y/N] — default No (fast path):** press Enter to
+  skip model download; web opens first, then import/pull later in
+  **Models** page (📦 Import tar/zip/GGUF/URL or Pull). Choose `y` only if
+  you want models from the efficiency table / custom Ollama / GGUF URL
+  downloaded during install — even then they pull in the **background**
+  (`tail -f model-pull.log`) and never block web/health.
 
 **Slim by default — for every install, even 60GB+ machines (v3.4):**
 total disk size is not what matters; Docker writes to its data-root
@@ -54,8 +58,8 @@ Then the installer checks CPU/RAM/disk (and stops with a clear message
 plus recovery commands if free disk cannot hold Docker + Ollama + your
 chosen models), offers swap on small machines,
 installs Docker Engine + Compose and basic tools if missing, clones this
-repo to `~/personalai-node`, writes `.env` with mode `600`, starts the stack,
-pulls selected Ollama models, waits for health, and checks Fleet heartbeat
+repo to `~/personalai-node`, writes `.env` with mode `600`, starts the stack, waits for health (web opens first; selected models
+pull in background only if you chose Download now), and checks Fleet heartbeat
 logs when Fleet is configured.
 
 Preview without changing the machine:

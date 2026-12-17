@@ -12,13 +12,16 @@
 #     bundled Chromium only with PAI_BUNDLED_BROWSER=1)
 #   PAI_DOCKER_FREE_GB / PAI_DOCKER_ROOT (test overrides for disk checks)
 #   PAI_PRUNE_CACHE=1 prune build cache before build without asking
+#   PAI_DOWNLOAD_MODELS=1 download PAI_MODELS in background after web opens
+#     (default: SKIP model download — web opens first, import/pull later
+#      in Models page; press Enter at the prompt to skip)
 #   PAI_DATA_DIR=/path  app+model data dir (bind mounts; default: largest
 #     writable partition, e.g. /data — NEVER a named volume on the small
 #     Docker partition, which filled during model pull, live 2026-12-16)
 #   PAI_NO_PULL=1 never git pull (protects local edits, e.g. a sed fix,
 #     from being overwritten by an older GitHub copy)
 set -uo pipefail
-VERSION="3.5.0-bind-data"
+VERSION="3.10.1-fast-install"
 REPO="${PAI_REPO:-https://github.com/Nyiboyz/PersonalAI-Node.git}"
 BRANCH="${PAI_BRANCH:-main}"
 INSTALL_DIR="${PAI_DIR:-$HOME/personalai-node}"
@@ -139,6 +142,11 @@ ask_yes(){ # $1 prompt $2 default y/n -> returns 0 yes
   [ "$NONINTERACTIVE" = 1 ] && { [ "$2" = y ]; return; }
   local v; printf '%s [%s]: ' "$1" "$2" >"$TTY"; IFS= read -r v <"$TTY" || v=""
   v="${v:-$2}"; case "$v" in y|Y|yes|YES) return 0;; *) return 1;; esac; }
+ask_yes_timeout(){ # $1 prompt $2 default $3 seconds — no answer = default
+  [ "$NONINTERACTIVE" = 1 ] && { [ "$2" = y ]; return; }
+  local v=""; printf '%s [%s] (auto-%s in %ss): ' "$1" "$2" "$2" "$3" >"$TTY"
+  IFS= read -r -t "$3" v <"$TTY" || v=""
+  v="${v:-$2}"; case "$v" in y|Y|yes|YES) return 0;; *) return 1;; esac; }
 slugify(){ echo "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g;s/--*/-/g;s/^-//;s/-$//'; }
 
 
@@ -168,15 +176,7 @@ docker_disk_check(){
     warn "Inodes ${DOCKER_INODE_PCT}% used on Docker partition — builds can fail 'no space' with GB free. Prune build cache: docker builder prune -af"
   fi
   if [ "$DOCKER_FREE_GB" -ge 0 ] && [ "$DOCKER_FREE_GB" -lt 15 ]; then
-    warn "Docker partition has only ${DOCKER_FREE_GB}GB free (<15GB) — this is the usual 'no space left' cause even on 60GB+ disks."
-    say "   Fix options:"
-    say "   1) Free cache/images:  docker builder prune -af && docker image prune -af   (keeps volumes/models)"
-    say "   2) Move Docker data-root to the big partition (docs/DISK-FULL-FIX.md):"
-    say "        sudo systemctl stop docker; sudo mkdir -p /data/docker"
-    say "        sudo rsync -aP /var/lib/docker/ /data/docker/"
-    say "        # set \"data-root\": \"/data/docker\" in /etc/docker/daemon.json (merge existing keys)"
-    say "        sudo systemctl start docker; docker info | grep -i 'docker root'"
-    say "   Slim build (default) needs far less and will be used either way."
+    warn "Docker partition ${DOCKER_FREE_GB}GB free (<15GB) — slim build used; if build fails 'no space': docker builder prune -af (details docs/DISK-FULL-FIX.md). Continuing…"
   fi
 }
 
@@ -415,9 +415,22 @@ wizard(){
   choose_models
   check_disk_for_build
 }
+DOWNLOAD_MODELS=0
 choose_models(){
   local rec; rec="$(recommend_for_ram "$RAM_GB")"
   say ""; say "🤖 Models — your RAM ${RAM_GB}GB → recommended main: $rec"
+  say "   ⏩ FAST PATH: press Enter to SKIP model download. Web opens first;"
+  say "      import/pull later in web UI → Models (⬆ Export / 📦 Import tar/zip/GGUF, or Pull)."
+  # Default SKIP: only download when explicitly asked / PAI_MODELS set.
+  if [ -n "${PAI_MODELS:-}" ] && [ "${PAI_DOWNLOAD_MODELS:-1}" = 1 ]; then DOWNLOAD_MODELS=1
+  elif [ "$NONINTERACTIVE" = 1 ]; then DOWNLOAD_MODELS=0
+  elif ask_yes "Download model now? (No = skip, import later after web opens)" n; then DOWNLOAD_MODELS=1
+  else DOWNLOAD_MODELS=0; fi
+  if [ "$DOWNLOAD_MODELS" != 1 ]; then
+    CHOSEN_MODELS=""; HF_GGUF_URL=""; MODEL_TOTAL_GB=0
+    say "   ⏭️  Model download skipped — cloud-only for now. After web opens:"
+    say "      Models → 📦 Import (tar/zip/GGUF/URL) or Pull $rec when ready."
+    return; fi
   say "   Tip: main chat + coder + vision/OCR + embed. One model loads at a time."
   print_model_table
   if [ -n "${PAI_MODELS:-}" ]; then CHOSEN_MODELS="$PAI_MODELS"
@@ -539,12 +552,12 @@ start_stack(){
   say "🚀 Building + starting stack — $BUILD_MODE…"
   say "💾 Before build: docker-partition free=${DOCKER_FREE_GB}GB ($DOCKER_ROOT)"
   if [ "$DRY_RUN" = 1 ]; then
-    say "[dry-run] docker builder prune -af (offered; PAI_PRUNE_CACHE=1 auto)"
+    say "[dry-run] docker builder prune -af (default NO, 10s timeout; PAI_PRUNE_CACHE=1 auto)"
     say "[dry-run] docker compose $profiles pull $pull_args || true"
     say "[dry-run] BUILDKIT_PROGRESS=plain docker compose $profiles up -d --build  # BASE_IMAGE=$PAI_BASE_IMAGE INSTALL_BROWSER=$PAI_INSTALL_BROWSER"
     say "[dry-run] on 'no space left': auto-retry slim (node:22-bookworm-slim, INSTALL_BROWSER=0, no browser profile)"
     return; fi
-  if [ "${PAI_PRUNE_CACHE:-0}" = 1 ] || { [ "$NONINTERACTIVE" != 1 ] && ask_yes "Prune Docker build cache before building (frees space, keeps volumes/models)?" y; }; then
+  if [ "${PAI_PRUNE_CACHE:-0}" = 1 ] || { [ "$NONINTERACTIVE" != 1 ] && ask_yes_timeout "Prune Docker build cache before building (frees space, keeps volumes/models)?" n 10; }; then
     docker builder prune -af >/dev/null 2>&1 || true; say "🧹 Build cache pruned."
     docker_disk_check
   fi
@@ -575,18 +588,37 @@ start_stack(){
   warn "Health not confirmed in 5 min — check docker compose logs app"
 }
 pull_models(){
-  [ -z "$CHOSEN_MODELS" ] && [ -z "$HF_GGUF_URL" ] && { say "🤖 No local model — add cloud key / model later in web UI."; return; }
-  local m; IFS=',' read -ra ms <<<"$CHOSEN_MODELS"
-  for m in "${ms[@]}"; do [ -z "$m" ] && continue; say "⬇️  Pulling $m …"
-    if [ "$DRY_RUN" = 1 ]; then say "[dry-run] docker exec personalai-ollama ollama pull $m"
-    else docker exec personalai-ollama ollama pull "$m" || warn "Pull $m failed — check free space at $DATA_DIR (df -h \"$DATA_DIR\"), prune cache/images only, retry in Models page."; fi; done
-  if [ -n "$HF_GGUF_URL" ]; then say "⬇️  Importing HuggingFace GGUF as $HF_MODEL_NAME …"
-    if [ "$DRY_RUN" = 1 ]; then say "[dry-run] download GGUF, docker cp, ollama create $HF_MODEL_NAME"
-    else mkdir -p "$INSTALL_DIR/models"
+  [ -z "$CHOSEN_MODELS" ] && [ -z "$HF_GGUF_URL" ] && { say "🤖 No local model downloaded — web is open; import/pull later in Models page (📦 Import tar/zip/GGUF or Pull)."; return; }
+  # Background pull: web/health already up, download must not block it.
+  local log="$INSTALL_DIR/model-pull.log"
+  if [ "$DRY_RUN" = 1 ]; then
+    say "[dry-run] background model pull -> $log (web opens immediately, not blocking health)"
+    local m; IFS=',' read -ra ms <<<"$CHOSEN_MODELS"
+    for m in "${ms[@]}"; do [ -n "$m" ] && say "[dry-run] nohup docker exec personalai-ollama ollama pull $m >> $log 2>&1 &"; done
+    [ -n "$HF_GGUF_URL" ] && say "[dry-run] background GGUF import $HF_MODEL_NAME >> $log"
+    return; fi
+  say "⬇️  Downloading models in BACKGROUND: $CHOSEN_MODELS"
+  say "   Web UI is already open — do not wait here. Progress: tail -f $log"
+  (
+    IFS=',' read -ra ms <<<"$CHOSEN_MODELS"
+    for m in "${ms[@]}"; do [ -z "$m" ] && continue
+      echo "[$(date '+%F %T')] Pulling $m …"
+      docker exec personalai-ollama ollama pull "$m" \
+        && echo "[$(date '+%F %T')] ✅ $m ready" \
+        || echo "[$(date '+%F %T')] ⚠️ Pull $m failed — retry in Models page / check df -h $DATA_DIR"
+    done
+    if [ -n "$HF_GGUF_URL" ]; then
+      echo "[$(date '+%F %T')] Importing HuggingFace GGUF as $HF_MODEL_NAME …"
+      mkdir -p "$INSTALL_DIR/models"
       curl -fL "$HF_GGUF_URL" -o "$INSTALL_DIR/models/custom.gguf" \
-      && docker cp "$INSTALL_DIR/models/custom.gguf" personalai-ollama:/tmp/custom.gguf \
-      && printf 'FROM /tmp/custom.gguf\n' | docker exec -i personalai-ollama sh -c 'cat > /tmp/Modelfile && ollama create '"$HF_MODEL_NAME"' -f /tmp/Modelfile' \
-      || warn "GGUF import failed — check URL is a direct .gguf link."; fi; fi
+        && docker cp "$INSTALL_DIR/models/custom.gguf" personalai-ollama:/tmp/custom.gguf \
+        && printf 'FROM /tmp/custom.gguf\n' | docker exec -i personalai-ollama sh -c 'cat > /tmp/Modelfile && ollama create '"$HF_MODEL_NAME"' -f /tmp/Modelfile' \
+        && echo "[$(date '+%F %T')] ✅ $HF_MODEL_NAME ready" \
+        || echo "[$(date '+%F %T')] ⚠️ GGUF import failed — check direct .gguf URL"
+    fi
+    echo "[$(date '+%F %T')] Model download finished."
+  ) >>"$log" 2>&1 &
+  say "   Background PID $! — Models page shows model when ready."
 }
 verify_fleet(){
   [ -z "$WORKER_URL" ] || [ -z "$PAIRING" ] && return
@@ -605,7 +637,8 @@ summary(){
     tailscale) say "   Web UI: http://personalai-node:8787 (tailnet)";;
     *) say "   Web UI: http://127.0.0.1:8787 (on this machine)";;
   esac
-  say "   Models: ${CHOSEN_MODELS:-cloud only} | Build: $BUILD_MODE | Idle stop: ${IDLE} min | Folder: $INSTALL_DIR"
+  say "   Models: ${CHOSEN_MODELS:-none yet — import/pull in Models page} | Build: $BUILD_MODE | Idle stop: ${IDLE} min | Folder: $INSTALL_DIR"
+  [ -n "$CHOSEN_MODELS" ] && say "   Model download running in background: tail -f $INSTALL_DIR/model-pull.log"
   say "   Next: open UI → create owner → add cloud key (optional) → Worker Fleet check."
   [ "$NODE_KIND" = instabox ] && say "   InstaBox: take a SNAPSHOT now so model+setup survive; machine auto-pauses idle (legit)."
   say "   Update:  cd $INSTALL_DIR && ./install.sh --update"
