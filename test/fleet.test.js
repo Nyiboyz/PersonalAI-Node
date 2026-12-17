@@ -221,7 +221,7 @@ test("declaration heartbeat + claim headers + result modelUsed/nodeId", async ()
   assert.equal(heartbeat.kind, "proxmox");
   for (const model of [...ollama.models, "cloud-model-x"])
     assert.ok(heartbeat.models.includes(model), `declared model ${model}`);
-  assert.deepEqual(heartbeat.capabilities, ["chat", "browser", "screenshot", "code", "custom", "image"]);
+  assert.deepEqual(heartbeat.capabilities, ["chat", "browser", "screenshot", "code", "custom", "image", "agent_task"]);
   assert.ok(!JSON.stringify(heartbeat).includes("test-cloud-key"), "no keys in declaration");
   // Status API + /api/me + Settings UI show identity, never secrets.
   const status = await call("GET", "/api/bridge/status", null, owner);
@@ -234,7 +234,7 @@ test("declaration heartbeat + claim headers + result modelUsed/nodeId", async ()
   const html = await (await fetch(base + "/")).text();
   assert.match(html, /Node identity \(fleet\)/);
   assert.match(html, /NODE_KIND/);
-  assert.match(html, /VM Edition v3.7.0/);
+  assert.match(html, /VM Edition v3.8.0/);
   assert.ok(!html.includes(PAIRING_SECRET));
   await mod._stopBridge();
 });
@@ -245,7 +245,7 @@ test("model selection heuristics + routing evaluation (pure)", () => {
     localModels: [...ollama.models],
     cloudModels: [{ providerId: "p1", providerName: "MockCloud", model: "cloud-model-x" }],
     models: [...ollama.models, "cloud-model-x"],
-    capabilities: ["chat", "browser", "screenshot", "code", "custom", "image"]
+    capabilities: ["chat", "browser", "screenshot", "code", "custom", "image", "agent_task"]
   };
   const select = (job, decl = declaration) => mod._selectModelForJob(job, decl);
   assert.equal(mod._modelSizeB("qwen3:14b"), 14);

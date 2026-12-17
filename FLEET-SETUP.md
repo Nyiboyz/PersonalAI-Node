@@ -56,7 +56,11 @@ carries the declaration:
 {
   "nodeId": "proxmox-home", "name": "Proxmox Home", "kind": "proxmox",
   "models": ["qwen3:14b", "qwen2.5-coder:7b", "cloud-model-x"],
-  "capabilities": ["chat", "browser", "screenshot", "code", "custom", "image"],
+  "capabilities": ["chat", "browser", "screenshot", "code", "custom", "image", "agent_task"],
+  "agentCapabilities": ["net_speed", "system_info", "printers", "devices",
+    "screenshot", "python", "shell", "installed_tools"],
+  "agentTasks": [{"type": "net_speed", "name": "Network speed",
+    "approvalRequired": false, "available": true, "reason": "…"}],
   "tools": [
     {"id": "calculator", "name": "Calculator", "description": "…",
      "kind": "builtin", "policy": "auto", "enabled": true, "danger": "safe"},
@@ -84,6 +88,7 @@ carries the declaration:
   | `code` | sandbox run enabled |
   | `custom` | at least one enabled custom tool is defined |
   | `image` | image tool enabled **and** ComfyUI URL or cloud provider configured |
+  | `agent_task` | always (v3.8.0 Agent Tasks); per-task `available`/`approvalRequired`/`reason` in `agentTasks` |
 
   Tools set to **never**/disabled in Settings → Tools remove the
   capability. "ask" still counts.
@@ -102,15 +107,22 @@ carries the declaration:
   once tools are cached, `available` for a plugin starter you have
   not imported yet). Connector URLs/commands/headers are never
   declared.
-- While a job runs (v3.7.0), the busy heartbeat (every 10s) also
-  carries `progress: {jobId, type, phase, tokens, elapsedMs, model, at}`
-  — phase is `starting` / `waiting-first-token` / `generating` /
-  `tool` / `waiting-approval`, tokens is the live generated-token
-  count. The result report includes `stats: {model, elapsedMs,
-  firstTokenMs, tokensPerSec, evalTokens, …}` for chat jobs. A local
-  model that produces no token for `OLLAMA_STALL_TIMEOUT_MS`
-  (default 120s) is aborted and the job fails with a clear
-  `MODEL_STALLED` message instead of hanging.
+- While a job runs, the busy heartbeat (every 10s keepalive) also
+  carries `progress: {jobId, type, phase, tokens, elapsedMs, model, at,
+  partial, partialChunk, partialLength, chunkIndex, chunkCount}` —
+  phase is `starting` / `waiting-first-token` / `generating` /
+  `tool` / `waiting-approval` / `agent_task`, tokens is the live
+  generated-token count, and the partial reply is chunked so a long
+  answer can be shown/sent in pieces. The result report includes
+  `stats: {model, elapsedMs, firstTokenMs, tokensPerSec, evalTokens, …}`
+  and `replyChunks` for chat jobs; error reports carry `code`,
+  `retryable`, and `partial` + `replyChunks` when a partial exists.
+  Timeout (v3.8.0): default `OLLAMA_TIMEOUT_MS=900000`; the old
+  300000 killed long replies at 300s and a legacy `.env` value of
+  exactly `300000` is auto-upgraded (runtime + `install.sh --update`
+  rewrite). Every token extends the deadline — the only mid-stream
+  error is no token for `OLLAMA_STALL_TIMEOUT_MS` (default 120s),
+  aborted with a clear `MODEL_STALLED` message instead of hanging.
 - Tools/connectors are computed live on every heartbeat, so adding a
   custom tool, changing a policy, or running Discover shows up in
   the Worker within one heartbeat — no restart needed.
@@ -204,6 +216,25 @@ A chat job payload may restrict tools for that one job:
   `ask` tools run — and report `{toolId, result, toolsUsed}`.
   Disabled/`never`/unknown tools fail the job with that honest error;
   no chat model is needed.
+
+### Agent Tasks (v3.8.0)
+
+Job type `agent_task`, payload `{taskType, args, approved?,
+scheduleId?, scheduled?}`. Task types: `net_speed` (ping + small-file
+download, honest method), `system_info`, `printers` (CUPS lpstat;
+Windows placeholder), `devices` (lsusb/lspci/ip neigh best-effort),
+`screenshot` (URL via Playwright or desktop scrot/import/grim;
+base64 PNG in the result for Telegram), `python` + `shell`
+(**approval-gated**: payload `approved:true` after owner approval, or
+the Worker approval round-trip; otherwise `APPROVAL_REQUIRED` and
+nothing runs), `installed_tools`. Scheduled Agent Tasks are created
+in the Worker and dispatched as these jobs (`scheduleId` is echoed in
+the result/history). Results are structured `{agentTask, taskType,
+status: done|unavailable, ok, summary, replyChunks, data, elapsedMs,
+screenshotBase64?}` — `unavailable` is an honest completed result
+(e.g. no CUPS/desktop in the container), not a crash. No chat model
+is needed (`modelUsed: null`). The same tasks run from the Node UI
+Agent Tasks page, which also shows history and local schedules.
 
 ### Model choice when the job does not pin one (heuristics)
 
@@ -310,3 +341,6 @@ never public 8787.
 | Two nodes fighting over jobs | Duplicated `NODE_ID` (cloned `.env`/volume) — give each machine its own id |
 | Identity changed after upgrade | app-data dir was recreated/deleted; set explicit `NODE_ID` in `.env` to pin it |
 | Modal job slow first time | GPU cold start after scale-to-zero; expected — see template notes |
+| Reply dies at exactly 300s | Pre-v3.8.0 `OLLAMA_TIMEOUT_MS=300000` — update the Node (`./install.sh --update` rewrites it to 900000; v3.8.0 also auto-upgrades it at runtime) |
+| Agent task `unavailable` | Honest per-task reason in the result/UI (no CUPS, no desktop, no Python in container) — install the missing piece or route to another node |
+| Agent python/shell `APPROVAL_REQUIRED` | Dispatch with `approved:true` only after owner approval, or approve via the Worker approval prompt |

@@ -471,9 +471,12 @@ PAI_DATA_DIR=$DATA_DIR
 PAI_BASE_IMAGE=$PAI_BASE_IMAGE
 PAI_INSTALL_BROWSER=$PAI_INSTALL_BROWSER
 BROWSER_WS_ENDPOINT=$([ "$BROWSER_PROFILE" = 1 ] && echo "ws://browser:3000/" || echo "")
-# Local chat speed (v3.7.0): streaming + think off for qwen3 + warm-up.
+# Local chat speed (v3.8.0): streaming + think off for qwen3 + warm-up.
+# Timeout 900000 (15 min): the old 300000 killed long replies at 300s
+# even while tokens were flowing. Token progress extends the deadline;
+# only 120s with NO token (STALL) errors.
 OLLAMA_THINK=false
-OLLAMA_TIMEOUT_MS=300000
+OLLAMA_TIMEOUT_MS=900000
 OLLAMA_STALL_TIMEOUT_MS=120000
 OLLAMA_NUM_PREDICT=1024
 OLLAMA_NUM_CTX=4096
@@ -621,6 +624,16 @@ main(){
     choose_data_dir
     grep -q '^PAI_DATA_DIR=' "$INSTALL_DIR/.env" || { printf 'PAI_DATA_DIR=%s\n' "$DATA_DIR" >> "$INSTALL_DIR/.env"
       say "   Added PAI_DATA_DIR=$DATA_DIR to .env (v3.5 bind mounts; migrate old named volumes per docs/DISK-FULL-FIX.md if you had chats/models)."; }
+    # v3.8.0: backfill the 300s-timeout root cause in old .env files.
+    # Exactly 300000 was the old installer default -> upgrade to
+    # 900000; missing -> add 900000. Any other explicit value is kept.
+    if grep -q '^OLLAMA_TIMEOUT_MS=300000[[:space:]]*$' "$INSTALL_DIR/.env"; then
+      sed -i 's|^OLLAMA_TIMEOUT_MS=300000[[:space:]]*$|OLLAMA_TIMEOUT_MS=900000|' "$INSTALL_DIR/.env"
+      say "   Upgraded OLLAMA_TIMEOUT_MS 300000 -> 900000 in .env (v3.8.0: long replies no longer die at 300s; token progress extends the deadline)."
+    elif ! grep -q '^OLLAMA_TIMEOUT_MS=' "$INSTALL_DIR/.env"; then
+      printf 'OLLAMA_TIMEOUT_MS=900000\n' >> "$INSTALL_DIR/.env"
+      say "   Added OLLAMA_TIMEOUT_MS=900000 to .env (v3.8.0 long-reply timeout fix)."
+    fi
     check_disk_for_build
     grep -q '^BROWSER_WS_ENDPOINT=ws://browser' "$INSTALL_DIR/.env" && BROWSER_PROFILE=1
     grep -q '^TWINGATE_NETWORK=.\+' "$INSTALL_DIR/.env" && ACCESS=twingate

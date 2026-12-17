@@ -1,6 +1,10 @@
 "use strict";
 /**
- * PersonalAI Node v3.7.0 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
+ * PersonalAI Node v3.8.0 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
+ * v3.8.0: 300s-timeout root fix (900s default, legacy 300000 .env auto-upgraded, token progress
+ * extends the deadline — only 120s with NO token errors), chunked long replies + progress
+ * keepalive heartbeat, and Agent Tasks (net_speed/system_info/printers/devices/screenshot/
+ * python/shell/installed_tools) as bridge job type "agent_task" + Node UI panel.
  * v3.7.0: streaming local/cloud chat (SSE to UI, NDJSON/SSE from model), think:false for qwen3,
  * history/context trimming, keep_alive + background warm-up, stall watchdog (no token 120s -> abort),
  * cancel, sane retry, empty/garbage guard, elapsed + tok/s stats, bridge progress heartbeat with tokens.
@@ -17,9 +21,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { execFile, spawn } = require("node:child_process");
+const os = require("node:os");
 const vm = require("node:vm");
 
-const VERSION = "3.7.0";
+const VERSION = "3.8.0";
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");
 const OLLAMA_URL = (process.env.OLLAMA_URL || "http://ollama:11434").replace(/\/$/, "");
 // --- chat generation settings (v3.7.0, all clamped to sane ranges) ---
@@ -31,7 +36,20 @@ const clampInt = (value, fallback, min, max) => {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
 };
-const OLLAMA_TIMEOUT_MS = clampInt(process.env.OLLAMA_TIMEOUT_MS, 300000, 30000, 900000);
+// v3.8.0 ROOT FIX for the "300s error": the old default AND the value
+// every old installer wrote into .env were both 300000, so a slow CPU
+// model generating a long reply was killed at exactly 300s even while
+// tokens were flowing. New default 900000 (15 min). An env value of
+// exactly 300000 is the legacy installer default, so it is upgraded to
+// 900000 at runtime too (install.sh --update also rewrites it in .env);
+// any other explicit value is honoured (clamped 30s..60min).
+const LEGACY_OLLAMA_TIMEOUT_MS = 300000;
+const DEFAULT_OLLAMA_TIMEOUT_MS = 900000;
+function resolveOllamaTimeoutMs(value) {
+  if (String(value ?? "").trim() === String(LEGACY_OLLAMA_TIMEOUT_MS)) return DEFAULT_OLLAMA_TIMEOUT_MS;
+  return clampInt(value, DEFAULT_OLLAMA_TIMEOUT_MS, 30000, 3600000);
+}
+const OLLAMA_TIMEOUT_MS = resolveOllamaTimeoutMs(process.env.OLLAMA_TIMEOUT_MS);
 const OLLAMA_STALL_MS = clampInt(process.env.OLLAMA_STALL_TIMEOUT_MS, 120000, 10000, 600000);
 const OLLAMA_NUM_PREDICT = clampInt(process.env.OLLAMA_NUM_PREDICT, 1024, 64, 4096);
 const OLLAMA_NUM_CTX = clampInt(process.env.OLLAMA_NUM_CTX, 4096, 1024, 32768);
@@ -53,6 +71,9 @@ function chatConfig() {
     think: OLLAMA_THINK, qwen3Think: false, numCtx: OLLAMA_NUM_CTX,
     numPredict: OLLAMA_NUM_PREDICT, keepAlive: OLLAMA_KEEP_ALIVE,
     timeoutMs: OLLAMA_TIMEOUT_MS, stallMs: OLLAMA_STALL_MS,
+    // Token progress extends the overall deadline (see watchdog); the
+    // hard cap only stops a model that generates forever.
+    hardTimeoutMs: Math.min(3600000, Math.max(OLLAMA_TIMEOUT_MS, OLLAMA_TIMEOUT_MS * 4)),
     historyMaxMessages: CHAT_HISTORY_MAX_MESSAGES, warmup: OLLAMA_WARMUP
   };
 }
@@ -69,6 +90,26 @@ function stripThinkContent(text) {
 }
 const isGarbageReply = (text) => !stripThinkContent(text).trim()
   || /^[\s.…·_\-=*#]+$/.test(stripThinkContent(text).trim());
+// Chunk a long reply for Telegram / Worker progress (v3.8.0): split on
+// paragraph/line/space boundaries near the limit, never mid-word when a
+// boundary exists. Default 3500 chars fits Telegram's 4096 limit with a
+// "(1/3)" style header added by the sender.
+function chunkReply(text, size = 3500) {
+  const limit = clampInt(size, 3500, 200, 100000);
+  let rest = String(text ?? "");
+  if (!rest) return [];
+  const chunks = [];
+  while (rest.length > limit) {
+    let cut = rest.lastIndexOf("\n\n", limit);
+    if (cut < limit * 0.5) cut = rest.lastIndexOf("\n", limit);
+    if (cut < limit * 0.5) cut = rest.lastIndexOf(" ", limit);
+    if (cut < limit * 0.5) cut = limit;
+    chunks.push(rest.slice(0, cut).trimEnd());
+    rest = rest.slice(cut).replace(/^\s+/, "");
+  }
+  if (rest.trim() || !chunks.length) chunks.push(rest);
+  return chunks.filter((c) => c.length);
+}
 /**
  * Trim history to fit the context window BEFORE sending. Before v3.7.0
  * the whole conversation (plus every tool result, 12k chars each) was
@@ -210,7 +251,7 @@ function emptyDb() {
   return {
     users: [], workspaces: [], sessions: [], conversations: [], providers: [], audit: [],
     personas: [], memories: [], knowledge: [], images: [], tasks: [], reminders: [],
-    prompts: [], customTools: [], connectors: [], usage: [], approvals: [], secrets: [],
+    prompts: [], customTools: [], connectors: [], usage: [], approvals: [], secrets: [], agentTasks: [],
     settings: { aiName: "PersonalAI", routing: "manual", telegramChatId: "", comfyUrl: "", embedModel: "", ttsUrl: "", sttUrl: "" },
     toolSettings: {}
   };
@@ -1037,7 +1078,7 @@ async function warmUpModel({ fetchImpl = fetch, attempts = 12, delayMs = 10000, 
           model: chosen, messages: [], stream: false, think: false,
           keep_alive: OLLAMA_KEEP_ALIVE, options: { num_ctx: OLLAMA_NUM_CTX }
         }),
-        signal: AbortSignal.timeout(300000)
+        signal: AbortSignal.timeout(OLLAMA_TIMEOUT_MS)
       });
       if (!r.ok) throw new Error(`Ollama warm-up failed (${r.status})`);
       await r.text().catch(() => "");
@@ -1085,9 +1126,14 @@ async function resolveTarget(target) {
  * (plain-JSON replies from non-streaming providers still parse).
  * opts: onToken(delta, info), onProgress(info), signal (cancel),
  * stallMs/timeoutMs overrides, fetchImpl/retryDelayMs (tests).
- * Watchdogs: no token/activity for stallMs (default 120s) -> abort
- * with a clear MODEL_STALLED error instead of hanging forever;
- * overall timeoutMs cap. Retry ONCE only when nothing was received
+ * Watchdogs (v3.8.0): no token/activity for stallMs (default 120s)
+ * -> abort with a clear MODEL_STALLED error instead of hanging
+ * forever. That is the ONLY mid-stream error: every token/chunk
+ * resets BOTH the stall watchdog and the overall deadline, so a
+ * long reply that keeps progressing never dies at 300s/900s just
+ * for being long (the v3.7-and-earlier 300s error). A hard cap
+ * (4x timeoutMs, max 60min) only stops endless generation.
+ * Retry ONCE only when nothing was received
  * yet (connection error / 502-504 / empty reply) — never after tokens
  * and never after a stall/timeout (the old code re-ran a full 600s
  * timeout, so a stuck chat could hang ~20 minutes).
@@ -1097,7 +1143,7 @@ async function resolveTarget(target) {
 async function callModel(target, messages, tools, opts = {}) {
   const fetchImpl = opts.fetchImpl || fetch;
   const stallMs = clampInt(opts.stallMs, OLLAMA_STALL_MS, 250, 600000);
-  const timeoutMs = clampInt(opts.timeoutMs, OLLAMA_TIMEOUT_MS, 1000, 900000);
+  const timeoutMs = clampInt(opts.timeoutMs, OLLAMA_TIMEOUT_MS, 1000, 3600000);
   const toolDefs = tools?.length ? tools.map(({ _realId, ...t }) => t) : [];
   const trimmed = trimMessages(messages, { tools: toolDefs });
   let lastError = null;
@@ -1133,35 +1179,55 @@ async function callModel(target, messages, tools, opts = {}) {
   }
   throw lastError;
 }
-function modelCallWatchdog({ stallMs, timeoutMs, signal, label }) {
+function modelCallWatchdog({ stallMs, timeoutMs, hardTimeoutMs, signal, label }) {
   const controller = new AbortController();
+  const startedAt = Date.now();
+  // Hard cap: progress extends the soft deadline, but a model that
+  // generates forever is still stopped (default 4x the soft timeout,
+  // capped at 60 min; num_predict normally ends replies far sooner).
+  const hardMs = clampInt(hardTimeoutMs, Math.min(3600000, Math.max(timeoutMs, timeoutMs * 4)), timeoutMs, 3600000);
   let failure = null;
-  let stallTimer = null;
+  let stallTimer = null, overallTimer = null, hardTimer = null;
   const abortWith = (code, message) => {
     if (failure) return;
     failure = new Error(message); failure.code = code;
+    failure.retryable = code !== "CHAT_CANCELLED";
     controller.abort(failure);
   };
   const armStall = () => {
     clearTimeout(stallTimer);
     stallTimer = setTimeout(() => abortWith("MODEL_STALLED",
-      `${label} produced no token for ${Math.round(stallMs / 1000)}s and was stopped. The model may still be loading, be too big for this machine's RAM, or Ollama may be stuck. Try again (it may be warm now), pick a smaller model (e.g. qwen3:4b), or check: docker ps, ollama ps, free -h.`), stallMs);
+      `${label} produced no token for ${Math.round(stallMs / 1000)}s and was stopped. The model may still be loading, be too big for this machine's RAM, or Ollama may be stuck. Any partial answer above is kept. Tap Retry (it may be warm now), pick a smaller model (e.g. qwen3:4b), or check: docker ps, ollama ps, free -h.`), stallMs);
     stallTimer.unref?.();
   };
-  const overallTimer = setTimeout(() => abortWith("MODEL_TIMEOUT",
-    `${label} did not finish within ${Math.round(timeoutMs / 1000)}s and was stopped. Try a shorter message or a smaller/faster model, or raise OLLAMA_TIMEOUT_MS in .env.`), timeoutMs);
-  overallTimer.unref?.();
+  const armOverall = () => {
+    // Soft deadline, re-armed by every token/chunk (activity): a
+    // progressing stream is never killed for total length. With no
+    // activity at all it still fires at timeoutMs (MODEL_TIMEOUT),
+    // unless the shorter stall watchdog fires first.
+    clearTimeout(overallTimer);
+    const remainingHard = startedAt + hardMs - Date.now();
+    if (remainingHard <= 0) return;
+    overallTimer = setTimeout(() => abortWith("MODEL_TIMEOUT",
+      `${label} made no progress for ${Math.round(timeoutMs / 1000)}s and was stopped. Any partial answer above is kept. Tap Retry, try a shorter message or a smaller/faster model, or raise OLLAMA_TIMEOUT_MS in .env (default 900000).`),
+      Math.min(timeoutMs, remainingHard));
+    overallTimer.unref?.();
+  };
+  hardTimer = setTimeout(() => abortWith("MODEL_TIMEOUT",
+    `${label} reached the hard limit of ${Math.round(hardMs / 1000)}s of continuous generation and was stopped. Any partial answer above is kept. Tap Retry for the rest, or ask for a shorter answer.`), hardMs);
+  hardTimer.unref?.();
+  const activity = () => { armStall(); armOverall(); };
   const onExternalAbort = () => abortWith("CHAT_CANCELLED", "Stopped by user.");
   if (signal) {
     if (signal.aborted) onExternalAbort();
     else signal.addEventListener("abort", onExternalAbort, { once: true });
   }
-  armStall();
+  activity();
   return {
     signal: controller.signal,
-    activity: armStall,
+    activity,
     failure: () => failure,
-    done: () => { clearTimeout(stallTimer); clearTimeout(overallTimer); signal?.removeEventListener?.("abort", onExternalAbort); }
+    done: () => { clearTimeout(stallTimer); clearTimeout(overallTimer); clearTimeout(hardTimer); signal?.removeEventListener?.("abort", onExternalAbort); }
   };
 }
 function streamStats(started, firstTokenAt, evalTokens, chunkTokens) {
@@ -1420,7 +1486,16 @@ async function runChat(user, { message, target, conversationId, personaId, useTo
     const result = await callModel(chosen, messages, defs, {
       signal,
       onToken: (delta, info) => { partial += delta; onToken?.(delta, { ...info, step }); },
-      onProgress: (info) => onProgress?.({ ...info, step, phase: "generating" })
+      onProgress: (info) => {
+        // v3.8.0 keepalive progress: partial reply chunked so the
+        // Worker/Telegram can show (or send) a long answer in pieces
+        // instead of one huge payload at the very end.
+        const chunks = chunkReply(partial);
+        onProgress?.({ ...info, step, phase: "generating",
+          partial: partial.slice(-4000), partialLength: partial.length,
+          partialChunk: chunks[chunks.length - 1] || "",
+          chunkIndex: Math.max(0, chunks.length - 1), chunkCount: chunks.length });
+      }
     });
     stats.steps += 1;
     stats.tokens += result.tokens || 0;
@@ -1554,14 +1629,22 @@ async function telegramSend(text) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = db.settings.telegramChatId || process.env.TELEGRAM_CHAT_ID;
   if (!token || !chatId) return false;
-  try {
-    const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text: String(text).slice(0, 3900) }),
-      signal: AbortSignal.timeout(15000)
-    });
-    return r.ok;
-  } catch { return false; }
+  // v3.8.0: long replies are chunked (Telegram limit 4096) instead of
+  // silently truncated at 3900 chars.
+  const chunks = chunkReply(String(text ?? ""), 3500);
+  let allOk = chunks.length > 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const body = chunks.length > 1 ? `(${i + 1}/${chunks.length})\n${chunks[i]}` : chunks[i];
+    try {
+      const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, text: body }),
+        signal: AbortSignal.timeout(15000)
+      });
+      if (!r.ok) allOk = false;
+    } catch { allOk = false; }
+  }
+  return allOk;
 }
 
 // ---------- scheduled tasks + reminders ----------
@@ -1602,6 +1685,433 @@ function startCron() {
 }
 
 
+// ---------- Agent Tasks (v3.8.0) ----------
+/**
+ * Node-side agent tasks, executed as bridge job type "agent_task"
+ * (dispatched/scheduled by the Worker) or directly from the Node UI
+ * (POST /api/agent-tasks/run). Payload: {taskType, args, approved?}.
+ * Read-only diagnostics (net_speed, system_info, printers, devices,
+ * screenshot, installed_tools) run directly. python + shell are
+ * APPROVAL-GATED: they run only when the payload carries an explicit
+ * owner approval (approved/preapproved/ownerApproved === true, set by
+ * the Worker after the owner approves / creates the schedule) or the
+ * Worker approval round-trip approves; otherwise the job fails with
+ * code APPROVAL_REQUIRED and nothing executes. Local UI runs require
+ * approved:true in the request body (the UI asks first).
+ * Every result is structured for Worker/Telegram:
+ *   {agentTask, taskType, status:"done"|"unavailable", ok, summary,
+ *    text, reply, replyChunks, data, elapsedMs, toolsUsed,
+ *    screenshotBase64?, screenshotMime?}
+ * "unavailable" is an honest completed result (e.g. no CUPS in the
+ * container, no desktop to screenshot), not a crash — Telegram still
+ * gets the explanation. History (without base64) is kept in
+ * db.agentTasks for the Node UI; scheduled agent tasks themselves are
+ * owned/dispatched by the Worker, the Node only displays its local
+ * scheduled chat tasks alongside (GET /api/agent-tasks).
+ */
+const AGENT_TASK_DEFS = [
+  { type: "net_speed", name: "Network speed", approvalRequired: false,
+    description: "Ping latency + single-stream download speed test (small file, indicative)." },
+  { type: "system_info", name: "System info", approvalRequired: false,
+    description: "CPU, RAM, disk, uptime and OS of this Node machine/container." },
+  { type: "printers", name: "Printers", approvalRequired: false,
+    description: "CUPS printers via lpstat (Linux). Windows printing is not supported by this Node." },
+  { type: "devices", name: "Devices", approvalRequired: false,
+    description: "USB/PCI devices and LAN neighbours, best-effort (lsusb/lspci/ip neigh)." },
+  { type: "screenshot", name: "Screenshot", approvalRequired: false,
+    description: "Screenshot a URL (Playwright) or the desktop (scrot/import/grim if present)." },
+  { type: "python", name: "Run Python", approvalRequired: true,
+    description: "Run Python code in the sandbox dir. Approval required; timeout + output caps." },
+  { type: "shell", name: "Run shell command", approvalRequired: true,
+    description: "Run a shell command in the existing coding sandbox. Approval required." },
+  { type: "installed_tools", name: "Installed tools", approvalRequired: false,
+    description: "Inventory of python/node/git/docker/ffmpeg etc. with versions." }
+];
+const AGENT_TASK_ALIASES = {
+  network_speed: "net_speed", speed_test: "net_speed", speedtest: "net_speed", ping: "net_speed",
+  system: "system_info", sysinfo: "system_info", info: "system_info",
+  printer: "printers", device: "devices", usb: "devices",
+  screen: "screenshot", capture: "screenshot",
+  py: "python", python3: "python", bash: "shell", command: "shell", exec: "shell",
+  tools: "installed_tools", inventory: "installed_tools", versions: "installed_tools"
+};
+function normalizeAgentTaskType(value) {
+  const raw = String(value ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (AGENT_TASK_DEFS.some((d) => d.type === raw)) return raw;
+  return AGENT_TASK_ALIASES[raw] || null;
+}
+const commandExistsCache = new Map();
+function commandExists(name) {
+  if (commandExistsCache.has(name)) return commandExistsCache.get(name);
+  let found = false;
+  if (name.includes("/")) { try { fs.accessSync(name, fs.constants.X_OK); found = true; } catch {} }
+  else for (const dir of String(process.env.PATH || "").split(path.delimiter)) {
+    if (!dir) continue;
+    try { fs.accessSync(path.join(dir, name), fs.constants.X_OK); found = true; break; } catch {}
+  }
+  commandExistsCache.set(name, found);
+  return found;
+}
+function agentTaskAvailability(type, platform = process.platform) {
+  switch (type) {
+    case "printers":
+      if (platform === "win32") return { available: false, reason: "Windows printers are not supported by this Linux Node (placeholder only). Run the Node on Linux with CUPS, or check printers on the Windows PC itself." };
+      return commandExists("lpstat")
+        ? { available: true, reason: "CUPS lpstat found." }
+        : { available: false, reason: "lpstat/CUPS is not installed in this Node container, so printers cannot be listed from here. Install CUPS on the host/VM (and share its socket) or check printers on a machine with CUPS." };
+    case "screenshot":
+      if (browserAvailable()) return { available: true, reason: "Playwright browser available for URL screenshots; desktop capture needs scrot/import/grim + a display." };
+      if (["scrot", "import", "grim", "gnome-screenshot"].some(commandExists))
+        return { available: true, reason: "Desktop screenshot tool found (needs a running display/DISPLAY)." };
+      return { available: false, reason: "No Playwright browser and no desktop screenshot tool (scrot/import/grim) in this Node — screenshot unavailable. Enable the browser profile or install scrot on a desktop VM." };
+    case "python":
+      return (commandExists("python3") || commandExists("python"))
+        ? { available: true, reason: `${commandExists("python3") ? "python3" : "python"} found.` }
+        : { available: false, reason: "Python is not installed in this Node container." };
+    case "shell":
+      return toolUsableForBridge("sandbox_run")
+        ? { available: true, reason: "Coding sandbox enabled." }
+        : { available: false, reason: "sandbox_run tool is disabled/never in Node Settings." };
+    case "devices":
+      return { available: true, reason: "Best-effort: lsusb/lspci/ip may be missing in slim containers; each source reports honestly." };
+    default:
+      return { available: true, reason: "" };
+  }
+}
+function declaredAgentTasks(platform = process.platform) {
+  return AGENT_TASK_DEFS.map((d) => ({
+    type: d.type, name: d.name, description: d.description,
+    approvalRequired: d.approvalRequired, ...agentTaskAvailability(d.type, platform)
+  }));
+}
+// Run a fixed binary with fixed args (never a shell string) for
+// diagnostics. Injectable in tests via opts.execImpl.
+function runCommand(file, args = [], { timeoutMs = 10000, maxBytes = 20000, cwd, env, input } = {}) {
+  return new Promise((resolve) => {
+    const child = execFile(file, args, {
+      timeout: Math.min(Math.max(timeoutMs, 100), 120000),
+      maxBuffer: Math.max(maxBytes * 2, 65536),
+      cwd, env: env || { PATH: process.env.PATH, HOME: cwd || DATA_DIR, LANG: "C.UTF-8" }
+    }, (error, stdout, stderr) => {
+      const out = String(stdout || "").slice(0, maxBytes);
+      const err = String(stderr || "").slice(0, maxBytes);
+      if (!error) return resolve({ ok: true, exitCode: 0, stdout: out, stderr: err });
+      resolve({
+        ok: false, exitCode: typeof error.code === "number" ? error.code : -1,
+        stdout: out, stderr: err,
+        error: error.code === "ENOENT" ? `${file} is not installed on this Node.`
+          : error.killed || error.signal ? `${file} timed out after ${Math.round(timeoutMs / 1000)}s.`
+          : (err.trim().split("\n")[0] || error.message)
+      });
+    });
+    if (input !== undefined) { child.stdin?.on("error", () => {}); child.stdin?.end(String(input)); }
+  });
+}
+const execOf = (opts) => typeof opts.execImpl === "function" ? opts.execImpl : runCommand;
+const round2 = (n) => Math.round(n * 100) / 100;
+const fmtBytes = (n) => n == null ? null
+  : n >= 1e9 ? `${round2(n / 1e9)} GB` : n >= 1e6 ? `${round2(n / 1e6)} MB` : `${Math.round(n / 1e3)} kB`;
+
+async function agentNetSpeed(args, opts) {
+  const exec = execOf(opts);
+  const fetchImpl = opts.fetchImpl || fetch;
+  const host = /^[a-zA-Z0-9.-]{1,253}$/.test(String(args.host || "")) ? String(args.host) : "1.1.1.1";
+  const bytes = clampInt(args.bytes, 1_000_000, 100_000, 5_000_000);
+  const url = args.url && isPublicHttpUrl(args.url) ? String(args.url)
+    : `https://speed.cloudflare.com/__down?bytes=${bytes}`;
+  const data = { method: "ping (ICMP, 3 packets) + single HTTPS download of a small file; indicative only, not an ISP-certified speed test. Upload is not measured.",
+    pingHost: host, downloadUrl: url, requestedBytes: bytes };
+  // Latency: ping first, HTTPS round-trip fallback (ICMP often blocked).
+  let pingMs = null, pingDetail = "";
+  if (opts.platform !== "win32" && (opts.execImpl || commandExists("ping"))) {
+    const r = await exec("ping", ["-c", "3", "-W", "2", host], { timeoutMs: 10000 });
+    const m = /=\s*[\d.]+\/([\d.]+)\//.exec(r.stdout || "") || /time[=<]([\d.]+)\s*ms/.exec(r.stdout || "");
+    if (m) pingMs = round2(Number(m[1]));
+    pingDetail = r.ok ? (r.stdout.match(/packet loss[^\n]*/)?.[0] || "") : (r.error || "ping failed");
+  }
+  if (pingMs === null) {
+    try {
+      const t0 = Date.now();
+      const r = await fetchImpl(url, { method: "HEAD", signal: AbortSignal.timeout(10000) });
+      await r.text?.().catch(() => "");
+      pingMs = Date.now() - t0;
+      data.latencyMethod = "HTTPS HEAD round-trip (ping unavailable/blocked)";
+    } catch (e) { data.latencyError = e.message; }
+  } else data.latencyMethod = "ping average";
+  data.pingMs = pingMs; data.pingDetail = pingDetail || undefined;
+  // Download speed.
+  const t0 = Date.now();
+  const response = await fetchImpl(url, { signal: AbortSignal.timeout(clampInt(args.timeoutMs, 30000, 5000, 120000)) });
+  if (!response.ok) throw new Error(`Download test failed (${response.status}) from ${url}. Check internet access or pass a different args.url.`);
+  const buf = Buffer.from(await response.arrayBuffer());
+  const seconds = Math.max((Date.now() - t0) / 1000, 0.001);
+  data.downloadBytes = buf.length;
+  data.downloadSeconds = round2(seconds);
+  data.downloadMbps = round2((buf.length * 8) / seconds / 1e6);
+  const summary = `🌐 Net speed: ping ${pingMs ?? "?"} ms (${data.latencyMethod || "unavailable"}), download ${data.downloadMbps} Mbps (${fmtBytes(buf.length)} in ${data.downloadSeconds}s, single stream).`;
+  return { status: "done", summary, data };
+}
+async function agentSystemInfo(args, opts) {
+  const cpus = os.cpus() || [];
+  const total = os.totalmem(), free = os.freemem();
+  let disk = null;
+  try {
+    const st = fs.statfsSync(DATA_DIR);
+    disk = { path: DATA_DIR, totalBytes: st.blocks * st.bsize, freeBytes: st.bavail * st.bsize,
+      usedPercent: st.blocks ? round2((1 - st.bavail / st.blocks) * 100) : null };
+  } catch { /* statfs unavailable: honest null */ }
+  const data = {
+    hostname: os.hostname(), platform: opts.platform || process.platform,
+    os: `${os.type()} ${os.release()}`, arch: os.arch(),
+    cpu: { model: cpus[0]?.model?.trim() || "unknown", cores: cpus.length,
+      loadAvg: os.loadavg().map(round2) },
+    memory: { totalBytes: total, freeBytes: free, usedPercent: round2((1 - free / total) * 100) },
+    disk, uptimeSeconds: Math.round(os.uptime()),
+    nodeUptimeSeconds: Math.round(process.uptime()), nodeVersion: process.version,
+    note: "Inside Docker this shows container-visible CPU/RAM and the data-volume disk, which may differ from host totals."
+  };
+  const summary = `🖥️ ${data.hostname}: ${data.os} (${data.arch}), ${data.cpu.cores} CPU core(s) ${data.cpu.model}, RAM ${fmtBytes(total - free)}/${fmtBytes(total)} (${data.memory.usedPercent}%), disk ${disk ? `${fmtBytes(disk.freeBytes)} free of ${fmtBytes(disk.totalBytes)}` : "unknown"}, up ${Math.floor(data.uptimeSeconds / 3600)}h ${Math.floor((data.uptimeSeconds % 3600) / 60)}m.`;
+  return { status: "done", summary, data };
+}
+async function agentPrinters(args, opts) {
+  const platform = opts.platform || process.platform;
+  if (platform === "win32")
+    return { status: "unavailable", summary: "🖨️ Printers: Windows printing is not supported by this Node (placeholder only) — check printers on the Windows PC itself, or run a Linux Node with CUPS.",
+      data: { platform, printers: [], supported: false } };
+  const exec = execOf(opts);
+  if (!opts.execImpl && !commandExists("lpstat"))
+    return { status: "unavailable", summary: "🖨️ Printers unavailable: lpstat/CUPS is not installed in this Node container. Install CUPS on the host/VM or check from a machine with CUPS.",
+      data: { platform, printers: [], supported: false, reason: "lpstat not installed" } };
+  const [p, a, d] = await Promise.all([
+    exec("lpstat", ["-p"], { timeoutMs: 8000 }),
+    exec("lpstat", ["-a"], { timeoutMs: 8000 }),
+    exec("lpstat", ["-d"], { timeoutMs: 8000 })
+  ]);
+  const printers = [];
+  for (const line of String(p.stdout || "").split("\n")) {
+    const m = /^printer\s+(\S+)\s+(.*)$/.exec(line.trim());
+    if (m) printers.push({ name: m[1], status: m[2].trim() });
+  }
+  const accepting = String(a.stdout || "").split("\n").filter(Boolean).map((l) => l.trim()).slice(0, 50);
+  const defaultPrinter = /:\s*(\S+)/.exec(d.stdout || "")?.[1] || null;
+  const data = { platform, supported: true, printers, accepting, defaultPrinter,
+    raw: { p: (p.stdout || p.error || "").slice(0, 2000), a: (a.stdout || "").slice(0, 2000) } };
+  const summary = printers.length
+    ? `🖨️ Printers (${printers.length}): ${printers.map((x) => `${x.name} — ${x.status}`).join("; ")}${defaultPrinter ? `. Default: ${defaultPrinter}` : ""}.`
+    : "🖨️ No CUPS printers configured on this Node (lpstat found none). Add a printer in CUPS on the host/VM first.";
+  return { status: "done", summary, data };
+}
+async function agentDevices(args, opts) {
+  const exec = execOf(opts);
+  const sources = [
+    ["usb", "lsusb", []], ["pci", "lspci", []], ["neighbours", "ip", ["neigh"]]
+  ];
+  const data = {};
+  for (const [key, file, argv] of sources) {
+    if (!opts.execImpl && !commandExists(file)) {
+      data[key] = { available: false, reason: `${file} is not installed in this Node container.`, items: [] };
+      continue;
+    }
+    const r = await exec(file, argv, { timeoutMs: 8000 });
+    const items = String(r.stdout || "").split("\n").map((l) => l.trim()).filter(Boolean).slice(0, 100);
+    data[key] = r.ok || items.length
+      ? { available: true, items }
+      : { available: false, reason: r.error || `${file} failed.`, items: [] };
+  }
+  const counts = Object.entries(data).map(([k, v]) => `${k}: ${v.available ? v.items.length : "unavailable"}`).join(", ");
+  const detail = ["usb", "pci", "neighbours"].flatMap((k) => data[k].items.slice(0, 15).map((i) => `• [${k}] ${i}`)).join("\n");
+  return { status: "done", summary: `🔌 Devices (${counts}).${detail ? `\n${detail}` : ""}`, data };
+}
+async function agentScreenshot(user, args, opts) {
+  if (args.url) {
+    if (!isPublicHttpUrl(args.url)) throw new Error("Screenshot URL must be a public http(s) URL.");
+    const result = await browserTool(user, "screenshot", { url: String(args.url) });
+    saveDb();
+    const attached = attachImageBase64(result.screenshot);
+    return { status: "done", summary: `📸 Screenshot of ${args.url}${result.title ? ` — "${result.title}"` : ""}.`,
+      data: { kind: "url", url: String(args.url), title: result.title || "", screenshot: result.screenshot },
+      ...attached };
+  }
+  // Desktop capture: only real on a desktop VM with a display.
+  const exec = execOf(opts);
+  const id = uid();
+  const file = path.join(DATA_DIR, "images", `${id}.png`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tools = [["scrot", ["-o", file]], ["grim", [file]],
+    ["gnome-screenshot", ["-f", file]], ["import", ["-window", "root", file]]];
+  const tool = tools.find(([name]) => opts.execImpl ? name === "scrot" : commandExists(name));
+  if (!tool || (!opts.execImpl && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY)) {
+    return { status: "unavailable",
+      summary: "📸 Desktop screenshot unavailable on this Node: no desktop/display here (headless container/VM) or no scrot/import/grim installed. Pass a URL to screenshot a web page instead, or run the Node on a desktop VM with scrot + DISPLAY set.",
+      data: { kind: "desktop", supported: false,
+        reason: !tool ? "no screenshot tool installed" : "no DISPLAY/WAYLAND_DISPLAY" } };
+  }
+  const r = await exec(tool[0], tool[1], { timeoutMs: 15000 });
+  if (!r.ok || !fs.existsSync(file) || !fs.statSync(file).size)
+    return { status: "unavailable", summary: `📸 Desktop screenshot failed with ${tool[0]}: ${r.error || "no image produced"}. Is a desktop session running?`,
+      data: { kind: "desktop", supported: false, tool: tool[0], error: r.error || null } };
+  db.images.push({ id, userId: user.id, prompt: "Desktop screenshot (agent task)", file: `${id}.png`, kind: "screenshot", createdAt: now() });
+  saveDb();
+  return { status: "done", summary: `📸 Desktop screenshot captured with ${tool[0]}.`,
+    data: { kind: "desktop", tool: tool[0], screenshot: `/api/images/${id}/file` },
+    ...attachImageBase64(`/api/images/${id}/file`) };
+}
+function attachImageBase64(screenshotPath) {
+  // Inline for Worker/Telegram (it cannot fetch /api/images from a
+  // private/paused Node). Cap keeps bridge payloads sane.
+  try {
+    const match = /^\/api\/images\/([\w-]+)\/file$/.exec(screenshotPath || "");
+    if (!match) return {};
+    const record = db.images.find((i) => i.id === match[1]);
+    if (!record) return {};
+    const file = path.join(DATA_DIR, "images", path.basename(record.file));
+    if (fs.statSync(file).size > 2_500_000)
+      return { screenshotNote: "Screenshot saved in Node Images (too large to inline for Telegram)." };
+    return { screenshotBase64: fs.readFileSync(file).toString("base64"), screenshotMime: "image/png" };
+  } catch { return {}; }
+}
+async function agentPython(user, args, opts) {
+  const exec = execOf(opts);
+  const code = String(args.code || args.script || "");
+  if (!code.trim()) throw new Error("python agent task needs args.code.");
+  if (code.length > 50000) throw new Error("Python code too large (50k chars max).");
+  const python = opts.execImpl ? "python3"
+    : commandExists("python3") ? "python3" : commandExists("python") ? "python" : null;
+  if (!python)
+    return { status: "unavailable", summary: "🐍 Python is not installed in this Node container, so the script was not run.",
+      data: { supported: false, reason: "python3/python not found" } };
+  const cwd = sandboxDir(user);
+  const dir = path.join(cwd, "agent-python");
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `task-${Date.now()}-${crypto.randomBytes(3).toString("hex")}.py`);
+  fs.writeFileSync(file, code, { mode: 0o600 });
+  const timeoutMs = clampInt(args.timeoutMs, 30000, 1000, 120000);
+  const r = await exec(python, [file], { timeoutMs, maxBytes: 20000, cwd,
+    input: args.stdin !== undefined ? String(args.stdin).slice(0, 20000) : undefined });
+  const data = { python, exitCode: r.exitCode, stdout: r.stdout || "", stderr: r.stderr || "",
+    timedOut: /timed out/.test(r.error || ""), script: path.relative(cwd, file) };
+  const out = (data.stdout || data.stderr || "(no output)").trim().slice(0, 3000);
+  return { status: "done", ok: r.ok,
+    summary: `🐍 Python finished (exit ${r.exitCode}${data.timedOut ? ", timed out" : ""}):\n${out}`, data };
+}
+async function agentShell(user, args, opts) {
+  const command = String(args.command || args.cmd || "");
+  if (!command.trim()) throw new Error("shell agent task needs args.command.");
+  if (!toolUsableForBridge("sandbox_run"))
+    return { status: "unavailable", summary: "💻 Shell unavailable: sandbox_run is disabled/never in Node Settings.",
+      data: { supported: false } };
+  const timeoutMs = clampInt(args.timeoutMs, 30000, 1000, 120000);
+  const r = opts.sandboxImpl ? await opts.sandboxImpl(user, command, timeoutMs)
+    : await runSandbox(user, command, timeoutMs);
+  saveDb();
+  const out = (r.stdout || r.stderr || "(no output)").trim().slice(0, 3000);
+  return { status: "done", ok: r.exitCode === 0,
+    summary: `💻 Shell finished (exit ${r.exitCode}):\n${out}`,
+    data: { command: command.slice(0, 500), exitCode: r.exitCode,
+      stdout: String(r.stdout || "").slice(0, 20000), stderr: String(r.stderr || "").slice(0, 20000) } };
+}
+const INSTALLED_TOOL_CHECKS = [
+  ["python3", ["--version"]], ["python", ["--version"]], ["node", ["--version"]],
+  ["npm", ["--version"]], ["git", ["--version"]], ["docker", ["--version"]],
+  ["ffmpeg", ["-version"]], ["curl", ["--version"]], ["ollama", ["--version"]],
+  ["lpstat", ["-r"]], ["ping", ["-V"]], ["lsusb", ["--version"]], ["lspci", ["--version"]],
+  ["scrot", ["--version"]], ["java", ["-version"]], ["go", ["version"]], ["rustc", ["--version"]]
+];
+async function agentInstalledTools(args, opts) {
+  const exec = execOf(opts);
+  const wanted = Array.isArray(args.tools) && args.tools.length
+    ? INSTALLED_TOOL_CHECKS.filter(([name]) => args.tools.map(String).includes(name))
+    : INSTALLED_TOOL_CHECKS;
+  const tools = await Promise.all(wanted.map(async ([name, argv]) => {
+    if (!opts.execImpl && !commandExists(name)) return { name, installed: false, version: null };
+    const r = await exec(name, argv, { timeoutMs: 3000, maxBytes: 2000 });
+    const first = String(r.stdout || r.stderr || "").split("\n").map((l) => l.trim()).filter(Boolean)[0] || null;
+    return { name, installed: Boolean(first) || r.ok, version: first ? first.slice(0, 160) : null };
+  }));
+  const have = tools.filter((t) => t.installed);
+  return { status: "done",
+    summary: `🧰 Installed tools (${have.length}/${tools.length}): ${have.map((t) => `${t.name} ${t.version || ""}`.trim()).join("; ") || "none found"}.`,
+    data: { tools } };
+}
+function recordAgentTask(entry) {
+  if (!Array.isArray(db.agentTasks)) db.agentTasks = [];
+  const { screenshotBase64, ...rest } = entry;
+  db.agentTasks.push({ ...rest, hasScreenshot: Boolean(screenshotBase64) });
+  if (db.agentTasks.length > 200) db.agentTasks = db.agentTasks.slice(-200);
+  saveDb();
+}
+async function executeAgentTask(user, taskTypeRaw, args = {}, opts = {}) {
+  const taskType = normalizeAgentTaskType(taskTypeRaw);
+  if (!taskType) {
+    const e = new Error(`Unknown agent task type: ${taskTypeRaw} (expected ${AGENT_TASK_DEFS.map((d) => d.type).join(", ")}).`);
+    e.code = "UNKNOWN_AGENT_TASK"; throw e;
+  }
+  const def = AGENT_TASK_DEFS.find((d) => d.type === taskType);
+  const safeArgs = args && typeof args === "object" ? args : {};
+  const started = Date.now();
+  opts.onProgress?.({ phase: "agent_task", taskType, detail: `Running ${def.name}…`, elapsedMs: 0 });
+  if (def.approvalRequired && opts.approved !== true) {
+    // Worker approval round-trip when available; never run unapproved.
+    let decision = null;
+    if (typeof opts.requestApproval === "function") {
+      try {
+        decision = await opts.requestApproval({
+          jobId: opts.jobId || null, toolId: `agent:${taskType}`,
+          toolName: `Agent task: ${def.name}`,
+          args: taskType === "python"
+            ? { code: String(safeArgs.code || safeArgs.script || "").slice(0, 2000) }
+            : { command: String(safeArgs.command || safeArgs.cmd || "").slice(0, 500) }
+        });
+      } catch { decision = null; }
+    }
+    if (!decision?.approved) {
+      const e = new Error(`Agent task "${taskType}" needs owner approval and was NOT run (approval ${decision?.status || "required"}). Approve it in the Worker/Node UI, or dispatch with approved:true after owner approval.`);
+      e.code = "APPROVAL_REQUIRED"; e.retryable = true;
+      recordAgentTask({ id: uid(), at: now(), taskType, status: "approval_required",
+        source: opts.source || "bridge", jobId: opts.jobId || null, summary: e.message, elapsedMs: Date.now() - started });
+      throw e;
+    }
+  }
+  let outcome;
+  try {
+    switch (taskType) {
+      case "net_speed": outcome = await agentNetSpeed(safeArgs, opts); break;
+      case "system_info": outcome = await agentSystemInfo(safeArgs, opts); break;
+      case "printers": outcome = await agentPrinters(safeArgs, opts); break;
+      case "devices": outcome = await agentDevices(safeArgs, opts); break;
+      case "screenshot": outcome = await agentScreenshot(user, safeArgs, opts); break;
+      case "python": outcome = await agentPython(user, safeArgs, opts); break;
+      case "shell": outcome = await agentShell(user, safeArgs, opts); break;
+      case "installed_tools": outcome = await agentInstalledTools(safeArgs, opts); break;
+    }
+  } catch (e) {
+    recordAgentTask({ id: uid(), at: now(), taskType, status: "error",
+      source: opts.source || "bridge", jobId: opts.jobId || null,
+      summary: e.message, elapsedMs: Date.now() - started });
+    throw e;
+  }
+  const result = {
+    agentTask: true, taskType, status: outcome.status || "done",
+    ok: outcome.ok !== undefined ? outcome.ok : outcome.status !== "unavailable",
+    summary: outcome.summary, text: outcome.summary, reply: outcome.summary,
+    replyChunks: chunkReply(outcome.summary),
+    data: outcome.data || {}, elapsedMs: Date.now() - started,
+    toolsUsed: [`agent:${taskType}`],
+    ...(outcome.screenshotBase64 ? { screenshotBase64: outcome.screenshotBase64, screenshotMime: outcome.screenshotMime || "image/png" } : {}),
+    ...(outcome.screenshotNote ? { screenshotNote: outcome.screenshotNote } : {}),
+    ...(opts.scheduleId ? { scheduleId: opts.scheduleId } : {}),
+    ...(opts.scheduled ? { scheduled: true } : {})
+  };
+  recordAgentTask({ id: uid(), at: now(), taskType, status: result.status,
+    source: opts.source || "bridge", jobId: opts.jobId || null,
+    scheduleId: opts.scheduleId || null, summary: result.summary.slice(0, 1000),
+    elapsedMs: result.elapsedMs, screenshotBase64: result.screenshotBase64 });
+  audit(user.email, "agent_task.run", `${taskType}:${result.status}`);
+  saveDb();
+  opts.onProgress?.({ phase: "agent_task_done", taskType, detail: result.summary.slice(0, 200), elapsedMs: result.elapsedMs });
+  return result;
+}
+
 // ---------- fleet declaration: models + capabilities + tools (v3.3/v3.6) ----------
 /**
  * The Node declares to the Worker what it can actually do right now:
@@ -1630,8 +2140,8 @@ function startCron() {
  * interactive approval; restricted jobs (allowedTools present) ask
  * the owner via the Worker instead (see bridge notes).
  */
-const CAPABILITY_ORDER = ["chat", "browser", "screenshot", "code", "custom", "image"];
-const JOB_TYPE_CAPABILITY = { chat: "chat", browser: "browser", screenshot: "screenshot", code: "code", custom: "custom", image: "image" };
+const CAPABILITY_ORDER = ["chat", "browser", "screenshot", "code", "custom", "image", "agent_task"];
+const JOB_TYPE_CAPABILITY = { chat: "chat", browser: "browser", screenshot: "screenshot", code: "code", custom: "custom", image: "image", agent_task: "agent_task", agent: "agent_task" };
 const DECLARATION_REFRESH_MS = 60_000;
 let declarationCache = { at: 0, localModels: [], ollamaOnline: false };
 let browserAvailabilityCache = null;
@@ -1659,7 +2169,11 @@ function nodeCapabilities({ localModels = declarationCache.localModels, cloudPro
     screenshot: browser && toolUsableForBridge("browser_screenshot"),
     code: toolUsableForBridge("sandbox_run"),
     custom: true, // fleet custom jobs run via chat engine even before custom tools are defined
-    image: hasImageEngine && toolUsableForBridge("image_generate")
+    image: hasImageEngine && toolUsableForBridge("image_generate"),
+    // v3.8.0 Agent Tasks: always declared (system_info/net_speed/etc.
+    // work on every Node); per-task availability + approval flags are
+    // in declaration.agentTasks so the Worker can route honestly.
+    agent_task: true
   };
   return CAPABILITY_ORDER.filter((capability) => available[capability]);
 }
@@ -1674,6 +2188,8 @@ function buildDeclaration(identity = NODE_IDENTITY) {
     // Computed live on every declaration so tool/policy/connector edits
     // show up on the next heartbeat without a restart.
     tools: declaredTools(), connectors: declaredConnectors(),
+    agentTasks: declaredAgentTasks(),
+    agentCapabilities: AGENT_TASK_DEFS.map((d) => d.type),
     // Internal detail for routing/model selection; stripped from the
     // heartbeat body by publicDeclaration().
     localModels, cloudModels, ollamaOnline: declarationCache.ollamaOnline,
@@ -1683,7 +2199,9 @@ function buildDeclaration(identity = NODE_IDENTITY) {
 const publicDeclaration = (declaration) => ({
   nodeId: declaration.nodeId, name: declaration.name, kind: declaration.kind,
   models: declaration.models, capabilities: declaration.capabilities,
-  tools: declaration.tools || [], connectors: declaration.connectors || []
+  tools: declaration.tools || [], connectors: declaration.connectors || [],
+  agentTasks: declaration.agentTasks || declaredAgentTasks(),
+  agentCapabilities: declaration.agentCapabilities || AGENT_TASK_DEFS.map((d) => d.type)
 });
 async function refreshDeclaration(identity = NODE_IDENTITY, { force = false, maxAgeMs = DECLARATION_REFRESH_MS } = {}) {
   if (force || Date.now() - declarationCache.at >= maxAgeMs) {
@@ -1805,6 +2323,7 @@ function jobNeedsModel(job) {
     case "screenshot": return !payload.url;
     case "code": return !payload.command;
     case "custom": return !(payload.toolId || payload.tool || payload.toolName || payload.name);
+    case "agent_task": case "agent": return false; // diagnostics/code run directly, no model
     default: return false; // image + unknown types need no chat model
   }
 }
@@ -1836,7 +2355,8 @@ function evaluateJobForNode(job, declaration) {
  *   GET  {WORKER_URL}/api/node/claim     -> 204, {job:null}, or a job
  *        {id, type, payload, nodeId?, model?, capability?}
  *        (bare or wrapped as {job:{...}})
- *        type: chat | browser | screenshot | code | custom | image | tool_test
+ *        type: chat | browser | screenshot | code | custom | image | tool_test | agent_task
+ *        agent_task payload {taskType, args, approved?, scheduleId?} (v3.8.0)
  *        chat payload may carry allowedTools:[ids] +
  *        toolPolicies:{id:"auto"|"ask"|"never"} (v3.6, see below);
  *        tool_test payload is {toolId, args} (single preapproved tool)
@@ -1959,6 +2479,7 @@ function bridgeStatus() {
     declaredModels: declaration.models,
     capabilities: declaration.capabilities,
     declaredTools: declaration.tools, declaredConnectors: declaration.connectors,
+    agentTasks: declaration.agentTasks, agentCapabilities: declaration.agentCapabilities,
     declaredAt: declaration.declaredAt,
     configured: envSet.WORKER_URL && envSet.NODE_PAIRING_SECRET,
     instaboxConfigured: envSet.INSTABOX_API_KEY && envSet.INSTABOX_MACHINE_ID,
@@ -1999,7 +2520,11 @@ async function bridgeHeartbeat(cfg, status, progress = null) {
       // shows tokens/phase and stuck detection works (best-effort).
       bridgeWorkerFetch(cfg, "/api/node/progress", {
         method: "POST", timeoutMs: 10000,
-        body: { jobId: progress.jobId, phase: progress.phase || "generating", tokens: progress.tokens || 0, partial: progress.partial || "", detail: progress.detail || "", elapsedMs: progress.elapsedMs || 0, model: progress.model || null }
+        body: { jobId: progress.jobId, phase: progress.phase || "generating", tokens: progress.tokens || 0,
+          partial: progress.partial || "", partialChunk: progress.partialChunk || "",
+          partialLength: progress.partialLength || 0, chunkIndex: progress.chunkIndex || 0,
+          chunkCount: progress.chunkCount || 0, taskType: progress.taskType || null,
+          detail: progress.detail || "", elapsedMs: progress.elapsedMs || 0, model: progress.model || null }
       }).catch(() => {});
     }
     if (res.ok) { bridge.lastHeartbeatAt = now(); if (bridgeRuntime) bridgeRuntime.lastHeartbeatMs = Date.now(); }
@@ -2179,7 +2704,8 @@ async function bridgeChat(user, message, payload, title, selection, jobContext =
   });
   if (result.pendingApproval) throw new Error("Tool approval is required in the Node UI for this job.");
   return {
-    reply: result.reply, toolsUsed: result.toolsUsed, target: result.target, stats: result.stats || null,
+    reply: result.reply, replyChunks: chunkReply(result.reply || ""),
+    toolsUsed: result.toolsUsed, target: result.target, stats: result.stats || null,
     // Truthful model actually used (selection may have fallen back).
     modelUsed: deriveModelUsed(result.target) ?? selection?.modelUsed ?? null,
     conversationId: result.conversation.id
@@ -2297,8 +2823,30 @@ async function executeBridgeJob(job, context = {}) {
       const result = await bridgeDirectTool(user, toolId, obj.args && typeof obj.args === "object" ? obj.args : {});
       return finish({ toolId, result, toolsUsed: [toolId] });
     }
+    case "agent_task":
+    case "agent": {
+      // v3.8.0 Agent Tasks. Scheduled tasks are dispatched by the
+      // Worker (scheduleId/scheduled echoed back + into history);
+      // python/shell need explicit owner approval in the payload or
+      // via the Worker approval round-trip (see executeAgentTask).
+      const taskType = obj.taskType || obj.agentTask || obj.task_type || obj.kind || obj.action
+        || (typeof obj.task === "string" && normalizeAgentTaskType(obj.task) ? obj.task : null);
+      if (!taskType) throw new Error(`agent_task job payload needs taskType (${AGENT_TASK_DEFS.map((d) => d.type).join(", ")}).`);
+      const args = (obj.args && typeof obj.args === "object") ? obj.args
+        : (obj.input && typeof obj.input === "object") ? obj.input
+        : (obj.params && typeof obj.params === "object") ? obj.params : obj;
+      const approved = obj.approved === true || obj.preapproved === true || obj.ownerApproved === true
+        || obj.approvalGranted === true || args.approved === true;
+      const result = await executeAgentTask(user, taskType, args, {
+        approved, jobId: job.id || null, source: obj.scheduleId || obj.scheduled ? "worker-schedule" : "bridge",
+        scheduleId: obj.scheduleId || null, scheduled: Boolean(obj.scheduled || obj.scheduleId),
+        requestApproval: jobContext.requestApproval, onProgress: jobContext.onProgress,
+        ...(context.agentOpts || {})
+      });
+      return finish(result);
+    }
     default:
-      throw new Error(`Unknown bridge job type: ${type} (expected chat, browser, screenshot, code, custom, image or tool_test).`);
+      throw new Error(`Unknown bridge job type: ${type} (expected chat, browser, screenshot, code, custom, image, tool_test or agent_task).`);
   }
 }
 
@@ -2437,6 +2985,9 @@ async function bridgeLoop(cfg, runtime) {
             cfg.warn(`[personalai] bridge job ${job.id} failed: ${e.message}`);
             await bridgeReportResult(cfg, {
               id: job.id, status: "error", error: e.message,
+              ...(e.code ? { code: e.code } : {}),
+              ...(e.retryable !== undefined ? { retryable: Boolean(e.retryable) } : {}),
+              ...(e.partial ? { partial: e.partial, replyChunks: chunkReply(e.partial) } : {}),
               ...(e.reason ? { reason: e.reason } : {}),
               nodeId: cfg.identity.id,
               modelUsed: jobNeedsModel(job) ? verdict.selection.modelUsed : null
@@ -2579,7 +3130,9 @@ async function streamChatResponse(req, res, run) {
     sendEvent("done", result);
   } catch (e) {
     finished = true;
-    sendEvent("error", { code: e.code || "CHAT_ERROR", message: e.message, conversationId: e.conversationId || null, partial: e.partial || null });
+    sendEvent("error", { code: e.code || "CHAT_ERROR", message: e.message, conversationId: e.conversationId || null,
+      partial: e.partial || null, replyChunks: e.partial ? chunkReply(e.partial) : [],
+      retryable: e.code !== "CHAT_CANCELLED" });
   } finally {
     clearInterval(ping);
     if (!res.writableEnded) res.end();
@@ -2716,6 +3269,44 @@ async function handle(req, res) {
       audit(user.email, "bridge.restart", status.running ? "polling" : "not configured");
       saveDb();
       return send(res, 200, { bridge: status });
+    }
+    // Agent Tasks (v3.8.0): capabilities + history + local schedule
+    // list. Scheduled agent tasks are dispatched by the Worker; the
+    // local list below is this Node's own scheduled chat tasks, shown
+    // so the owner sees everything that can run here in one place.
+    if (route === "GET /api/agent-tasks") {
+      if (!requireAuth()) return;
+      return send(res, 200, {
+        capabilities: declaredAgentTasks(),
+        agentCapabilities: AGENT_TASK_DEFS.map((d) => d.type),
+        history: (db.agentTasks || []).slice(-100).reverse(),
+        schedules: db.tasks.filter((t) => t.userId === user.id).map((t) => ({
+          id: t.id, name: t.name, scheduleType: t.scheduleType, timeHhmm: t.timeHhmm,
+          nextRunAt: t.nextRunAt, enabled: t.enabled, lastStatus: t.lastStatus, source: "node-local"
+        })),
+        scheduleNote: "Scheduled Agent Tasks are created in the Worker and dispatched to this Node as agent_task jobs; the list above is this Node's local scheduled chat tasks."
+      });
+    }
+    if (route === "POST /api/agent-tasks/run") {
+      if (!requireAuth()) return;
+      const body = await readBody(req);
+      const taskType = normalizeAgentTaskType(body.taskType || body.type);
+      if (!taskType) return fail(res, 400, "UNKNOWN_AGENT_TASK",
+        `Unknown agent task type (expected ${AGENT_TASK_DEFS.map((d) => d.type).join(", ")}).`);
+      const def = AGENT_TASK_DEFS.find((d) => d.type === taskType);
+      // Local run is an explicit owner action, but python/shell still
+      // require the UI's approval confirmation flag.
+      if (def.approvalRequired && body.approved !== true)
+        return fail(res, 403, "APPROVAL_REQUIRED",
+          `Agent task "${taskType}" needs approval. Confirm in the UI (approved:true) before it runs.`);
+      try {
+        const result = await executeAgentTask(user, taskType,
+          body.args && typeof body.args === "object" ? body.args : {},
+          { approved: body.approved === true, source: "node-ui" });
+        return send(res, 200, { result });
+      } catch (e) {
+        return fail(res, e.code === "APPROVAL_REQUIRED" ? 403 : 502, e.code || "AGENT_TASK_ERROR", e.message);
+      }
     }
     // encrypted named secrets for custom tools/connectors (values never returned)
     if (route === "GET /api/secrets") {
@@ -3274,5 +3865,11 @@ module.exports = {
   _stripThinkContent: stripThinkContent, _isGarbageReply: isGarbageReply,
   _trimMessages: trimMessages, _warmUpModel: warmUpModel,
   _warmupState: () => warmupState, _resolveTarget: resolveTarget,
-  _runChat: runChat
+  _runChat: runChat,
+  // v3.8.0 timeout fix + Agent Tasks (test hooks)
+  _resolveOllamaTimeoutMs: resolveOllamaTimeoutMs, _chunkReply: chunkReply,
+  _modelCallWatchdog: modelCallWatchdog,
+  _executeAgentTask: executeAgentTask, _declaredAgentTasks: declaredAgentTasks,
+  _normalizeAgentTaskType: normalizeAgentTaskType, _agentTaskDefs: AGENT_TASK_DEFS,
+  _runCommand: runCommand, _commandExists: commandExists
 };

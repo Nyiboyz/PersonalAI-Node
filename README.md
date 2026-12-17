@@ -159,6 +159,37 @@ node. See [docs/FLEET-SETUP.md](docs/FLEET-SETUP.md).
 > tools. Never commit, screenshot, paste or share it. If it leaks, rotate it
 > in the Worker and on every node.
 
+## Agent Tasks (v3.8.0)
+
+The Worker/Telegram can dispatch diagnostics and approved code to this
+machine as bridge jobs of type `agent_task`
+(`payload: {taskType, args, approved?, scheduleId?}`), and the same
+tasks run from the Node UI **Agent Tasks** page (capabilities panel,
+run buttons, history, local schedule list). Scheduled Agent Tasks are
+created in the Worker and dispatched here; the Node displays its local
+scheduled chat tasks alongside. The heartbeat declares capability
+`agent_task` plus per-task availability/approval in `agentTasks`.
+
+| taskType | What it does | Approval |
+|---|---|---|
+| `net_speed` | Ping latency + single-stream small-file download Mbps (indicative, method stated; upload not measured) | no |
+| `system_info` | CPU/RAM/disk/uptime/OS (container-visible values, noted) | no |
+| `printers` | CUPS `lpstat -p/-a/-d`; honest `unavailable` without CUPS, Windows is a placeholder only | no |
+| `devices` | `lsusb`/`lspci`/`ip neigh`, best-effort per source | no |
+| `screenshot` | URL via Playwright, or desktop via scrot/import/grim + display; honest `unavailable` headless; PNG returned base64 for Telegram | no |
+| `python` | Python code in the sandbox dir, timeout/output caps, python3 detection | **yes** |
+| `shell` | Shell command in the existing coding sandbox | **yes** |
+| `installed_tools` | python/node/git/docker/ffmpeg/… versions inventory | no |
+
+Python/shell never run unapproved: the payload must carry
+`approved: true` (set by the Worker after owner approval / schedule
+creation) or the Worker approval round-trip must approve; otherwise
+the job fails `APPROVAL_REQUIRED` and nothing executes. Results are
+structured `{agentTask, taskType, status: done|unavailable, ok,
+summary, replyChunks, data, elapsedMs, screenshotBase64?}` so Telegram
+gets a readable summary (chunked) plus the screenshot image. History
+(without base64) is kept on the Node and shown in the UI.
+
 ## Access the Node web UI
 
 Default binding is `127.0.0.1:8787` on the Node machine only.
@@ -216,13 +247,20 @@ Copy `.env.example` to `.env` for manual installs. Important names:
 - `COMFYUI_URL`, `BROWSER_WS_ENDPOINT`
 - `PAI_DATA_DIR` (app+model bind-mount dir on the big partition;
   installer auto-detects, default `./data`)
-- Local chat speed (v3.7.0): `OLLAMA_THINK` (default `false`; qwen3 is
+- Local chat speed (v3.8.0): `OLLAMA_THINK` (default `false`; qwen3 is
   always `think:false`), `OLLAMA_NUM_CTX` (4096), `OLLAMA_NUM_PREDICT`
   (1024), `OLLAMA_KEEP_ALIVE` (`30m`), `OLLAMA_WARMUP` (`1`),
-  `OLLAMA_WARMUP_MODEL`, `OLLAMA_TIMEOUT_MS` (300000),
-  `OLLAMA_STALL_TIMEOUT_MS` (120000 — abort with a clear error if the
-  model produces no token for this long), `CHAT_HISTORY_MAX_MESSAGES`
-  (24). Replies stream token-by-token in the Node UI and bridge jobs;
+  `OLLAMA_WARMUP_MODEL`, `OLLAMA_TIMEOUT_MS` (900000 — 15 min; the old
+  300000 default killed long replies at exactly 300s even while tokens
+  were flowing, and a legacy `.env` value of exactly `300000` is
+  auto-upgraded at runtime and rewritten by `install.sh --update`),
+  `OLLAMA_STALL_TIMEOUT_MS` (120000 — the only mid-stream error: abort
+  with a clear error + Retry, partial answer kept, if the model
+  produces no token for this long; every token extends the overall
+  deadline, so a progressing long reply is never cut off for length),
+  `CHAT_HISTORY_MAX_MESSAGES` (24). Replies stream token-by-token in
+  the Node UI and bridge jobs (progress heartbeat every 10s with
+  partial-reply chunks; long replies are chunked for Telegram);
   elapsed time + tok/s are shown per answer. Dashboard/Settings explain
   the live values. Bigger context/reply/model = slower on CPU.
 - `PAI_BASE_IMAGE`, `PAI_INSTALL_BROWSER` (build mode; slim =
