@@ -307,7 +307,7 @@ function targetOptions(selected="auto"){
 function shell(content,title){
   $("#root").innerHTML=`<div class="scrim" id="scrim" onclick="closeDrawer()"></div><div id="app">
   <aside id="sidebar">
-    <div class="brand"><div class="orb"></div><div class="brand-text"><b>${esc(state.settings.aiName)}</b><small>VM Edition v3.9.0</small></div></div>
+    <div class="brand"><div class="orb"></div><div class="brand-text"><b>${esc(state.settings.aiName)}</b><small>VM Edition v3.10.0</small></div></div>
     <nav>${NAV.map(([id,icon,label])=>`<button class="${state.page===id?"active":""}" onclick="go('${id}')">${icon}<span class="label">${label}</span></button>`).join("")}</nav>
     <div class="themes" id="themes"></div>
     <div class="small muted" style="padding:0 8px">${esc(state.user.name)} · ${esc(state.user.role)}<br>
@@ -814,11 +814,23 @@ async function renderModels(){
   ${m.local.map((x,i)=>`<div class="kv"><span>${isEmbedModel(x.name)?"🧲":"🤖"} <b>${esc(x.name)}</b> <span class="muted">${x.sizeBytes?Math.round(x.sizeBytes/1e9*10)/10+" GB":""}</span>
   ${isEmbedModel(x.name)?'<span class="badge warn">embeddings only — cannot chat</span>':""}
   ${loaded.some(l=>l.name===x.name)?'<span class="badge ok">loaded in RAM</span>':""}</span>
-  <button class="btn danger" onclick="deleteModelIdx(${i})">Delete</button></div>`).join("")||'<p class="muted">No local model installed yet — pull one below (install later, anytime).</p>'}
+  <span class="row" style="gap:6px"><button class="btn ghost" onclick="exportModelIdx(${i})">⬆ Export</button>
+  <button class="btn danger" onclick="deleteModelIdx(${i})">Delete</button></span></div>`).join("")||'<p class="muted">No local model installed yet — pull one below (install later, anytime).</p>'}
   <label>Pull model</label><div class="row"><input id="f-model" placeholder="qwen3:8b">
   <button class="btn" onclick="pullModel()">⬇ Pull</button></div>
   <div id="pull-status" class="small muted">${m.pull?.active?`Pulling ${esc(m.pull.model)}: ${esc(m.pull.status)} ${m.pull.percent??""}%`:""}</div>
   <h4>RAM guidance</h4>${m.ramGuidance.map(g=>`<p class="small"><b>${esc(g.ram)}:</b> ${esc(g.models)}</p>`).join("")}</div>
+
+  <div class="card"><h3>📦 Import / Export model (no re-download)</h3>
+  <p class="help">Slow internet? Export a model here as one .tar file, copy it (USB/LAN) to another PersonalAI Node, Import there.
+  Also accepts .zip with same layout or a single .gguf from Hugging Face. Checksums verified, disk checked first. Owner/admin only.</p>
+  <label>Import file (.tar / .zip / .gguf)</label><input id="f-import-file" type="file" accept=".tar,.zip,.gguf">
+  <label>Model name (GGUF only, e.g. qwen3:4b)</label><input id="f-import-name" placeholder="qwen3:4b">
+  <button class="btn" onclick="importModelFile()">⬇ Import model</button>
+  <label>…or import from URL (.tar/.zip/.gguf)</label><input id="f-import-url" placeholder="https://…/model.gguf">
+  <button class="btn ghost" onclick="importModelUrl()">Import from URL</button>
+  <div id="import-status" class="small muted" style="margin-top:8px"></div>
+  <progress id="import-progress" max="100" value="0" style="width:100%;display:none"></progress></div>
   <div class="card"><h3>☁️ Cloud providers</h3>
   ${m.cloud.map(p=>`<div class="row"><span><b>${esc(p.name)}</b> · ${esc(p.model)}<br><small class="muted">${esc(p.baseUrl)}</small></span>
   <button class="btn danger" onclick="deleteItem('/api/providers/${p.id}')">Delete</button></div>`).join("")||'<p class="muted">No cloud provider yet.</p>'}
@@ -831,6 +843,58 @@ async function renderModels(){
   ${["manual","local-first","cloud-first"].map(r=>`<option ${state.settings.routing===r?"selected":""}>${r}</option>`).join("")}</select>
   <button class="btn" onclick="saveSettings({routing:$('#f-routing').value})">Save routing</button></div>`,"Model Manager");
   if(m.pull?.active)setTimeout(()=>{if(state.page==="models")render();},4000);
+}
+
+function exportModelIdx(i){
+  const name=state.models?.local?.[i]?.name;if(!name)return;
+  toast(`Preparing export of ${name} — download starts shortly, large models take a while.`);
+  const a=document.createElement("a");a.href=`/api/models/export?name=${encodeURIComponent(name)}`;a.download="";document.body.appendChild(a);a.click();a.remove();
+}
+function importStatus(text,percent){
+  const el=$("#import-status"),bar=$("#import-progress");
+  if(el)el.textContent=text;
+  if(bar){bar.style.display=percent==null?"none":"block";if(percent!=null)bar.value=percent;}
+}
+async function pollImport(){
+  for(let i=0;i<720;i++){
+    const r=await api("GET","/api/models/import/status");const im=r.import||{};
+    importStatus(im.active?`${im.phase} ${im.file||""} ${im.percent??""}%`:"",im.percent);
+    if(!im.active){
+      if(im.phase==="done"){toast(`✅ Model imported: ${im.model}`);render();return;}
+      if(im.phase==="error"){toast(`Import failed: ${im.error}`,true);importStatus(`❌ ${im.error}`,null);return;}
+      return;
+    }
+    await new Promise(r=>setTimeout(r,2000));
+  }
+}
+async function importModelFile(){
+  const file=$("#f-import-file")?.files?.[0];
+  if(!file)return toast("Choose a .tar, .zip, or .gguf file first.",true);
+  const modelName=$("#f-import-name")?.value?.trim();
+  if(/\.gguf$/i.test(file.name)&&!modelName)return toast("GGUF import needs a model name, e.g. qwen3:4b.",true);
+  try{
+    importStatus(`Uploading ${file.name} (${(file.size/1e9).toFixed(2)} GB)…`,0);
+    const session=await api("POST","/api/models/import/session",{filename:file.name,size:file.size,modelName});
+    const chunk=session.chunkBytes||8*1024*1024;let offset=session.received||0;
+    while(offset<file.size){
+      const part=file.slice(offset,Math.min(file.size,offset+chunk));
+      const res=await fetch(`/api/models/import/chunk?id=${session.id}&offset=${offset}`,{method:"PUT",body:part});
+      const data=await res.json().catch(()=>({}));
+      if(res.status===409&&Number.isFinite(data.received)){offset=data.received;continue;}
+      if(!res.ok)throw new Error(data.error?.message||`Upload failed (${res.status}) — tap Import again to resume.`);
+      offset=data.received;
+      importStatus(`Uploading ${file.name}: ${Math.round(offset/file.size*100)}%`,Math.round(offset/file.size*100));
+    }
+    await api("POST","/api/models/import/complete",{id:session.id});
+    importStatus("Extracting + verifying checksums…",0);
+    pollImport();
+  }catch(e){toast(e.message,true);importStatus(`❌ ${e.message}`,null);}
+}
+async function importModelUrl(){
+  const url=$("#f-import-url")?.value?.trim();const modelName=$("#f-import-name")?.value?.trim();
+  if(!url)return toast("Paste a .tar/.zip/.gguf URL first.",true);
+  try{await api("POST","/api/models/import/url",{url,modelName});toast("Download started — progress below.");pollImport();}
+  catch(e){toast(e.message,true);}
 }
 async function pullModel(){
   try{await api("POST","/api/models/pull",{name:$("#f-model").value});notice("Pull started — progress refreshes here.");render();}

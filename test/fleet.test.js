@@ -234,7 +234,7 @@ test("declaration heartbeat + claim headers + result modelUsed/nodeId", async ()
   const html = await (await fetch(base + "/")).text();
   assert.match(html, /Node identity \(fleet\)/);
   assert.match(html, /NODE_KIND/);
-  assert.match(html, /VM Edition v3.9.0/);
+  assert.match(html, /VM Edition v3.10.0/);
   assert.ok(!html.includes(PAIRING_SECRET));
   await mod._stopBridge();
 });

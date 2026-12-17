@@ -159,7 +159,7 @@ node. See [docs/FLEET-SETUP.md](docs/FLEET-SETUP.md).
 > tools. Never commit, screenshot, paste or share it. If it leaks, rotate it
 > in the Worker and on every node.
 
-## Agent Tasks (v3.8.0, infra_check v3.9.0)
+## Agent Tasks (v3.8.0, infra_check v3.10.0)
 
 The Worker/Telegram can dispatch diagnostics and approved code to this
 machine as bridge jobs of type `agent_task`
@@ -191,7 +191,7 @@ summary, replyChunks, data, elapsedMs, screenshotBase64?}` so Telegram
 gets a readable summary (chunked) plus the screenshot image. History
 (without base64) is kept on the Node and shown in the UI.
 
-### Infra Check plugin (v3.9.0, sanitized)
+### Infra Check plugin (v3.10.0, sanitized)
 
 `plugins/infra-check/` adds the approval-gated `infra_check` task +
 ask-policy tool `plugin:infra-check:run`: headless-Playwright
@@ -337,3 +337,10 @@ Node VM isolated, and treat sandbox/custom-tool execution as powerful.
 ## License
 
 Copyright (c) 2026 Kyaw Nyi Nyi Maung. All rights reserved — see [LICENSE](LICENSE). This repo is public for installer access; no open-source licence is granted.
+
+## Model Import / Export (v3.10.0)
+Slow download? Move models between machines without re-downloading:
+- **Export:** Models page → ⬆ Export next to a model → downloads `<model>.personalai-model.tar` (manifest + blobs + per-file SHA-256 checksums).
+- **Import:** Models page → 📦 Import → choose the .tar (or .zip same layout, or a single .gguf + model name), or paste a URL. Upload is chunked (8 MB) with progress and resume-on-retry; checksums and free disk are verified before anything is committed.
+- Owner/admin only; every import/export is audit-logged. Size limit `MODEL_IMPORT_MAX_GB` (default 100).
+- Docker: app shares the `ollama-data` bind mount at `/ollama-data` (`OLLAMA_MODELS_DIR=/ollama-data/models`) — keep that volume line in docker-compose.yml.

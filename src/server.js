@@ -1,7 +1,7 @@
 "use strict";
 /**
- * PersonalAI Node v3.9.0 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
- * v3.9.0: sanitized Infra Check plugin + agent task (NAS/printer/UniFi/firewall/Proxmox/speedtest
+ * PersonalAI Node v3.10.0 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
+ * v3.10.0: sanitized Infra Check plugin + agent task (NAS/printer/UniFi/firewall/Proxmox/speedtest
  * headless-Playwright screenshot checks; URLs/credentials ONLY from Node .env / {{secret:}} refs,
  * never plugin files, job args, declarations or results; approval-gated; daily schedule option).
  * v3.8.0: 300s-timeout root fix (900s default, legacy 300000 .env auto-upgraded, token progress
@@ -27,7 +27,8 @@ const { execFile, spawn } = require("node:child_process");
 const os = require("node:os");
 const vm = require("node:vm");
 
-const VERSION = "3.9.0";
+const VERSION = "3.10.0";
+const modelTransfer = require("./model-transfer");
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");
 const OLLAMA_URL = (process.env.OLLAMA_URL || "http://ollama:11434").replace(/\/$/, "");
 // --- chat generation settings (v3.7.0, all clamped to sane ranges) ---
@@ -1050,6 +1051,8 @@ async function ollamaModels() {
   } catch { return { online: false, models: [] }; }
 }
 let pullState = { active: false, model: null, status: "idle", percent: null, error: null };
+let importState = { active: false, phase: "idle", file: null, bytes: 0, total: null, percent: null, error: null, model: null };
+const importSessions = new Map(); // id -> {file, filename, size, received, modelName, userId, at}
 async function startPull(name) {
   pullState = { active: true, model: name, status: "starting", percent: null, error: null };
   try {
@@ -1715,7 +1718,7 @@ function startCron() {
       audit("system", "reminder.delivered", reminder.text);
     }
     if (due.length) saveDb();
-    // v3.9.0 optional Node-local daily Infra Check (env opt-in only;
+    // v3.10.0 optional Node-local daily Infra Check (env opt-in only;
     // Worker-scheduled agent_task jobs are the other option — use one).
     void runInfraDailyIfDue().catch((e) =>
       console.warn(`[personalai] infra daily check failed: ${e.message}`));
@@ -2088,7 +2091,7 @@ async function agentInstalledTools(args, opts) {
     summary: `🧰 Installed tools (${have.length}/${tools.length}): ${have.map((t) => `${t.name} ${t.version || ""}`.trim()).join("; ") || "none found"}.`,
     data: { tools } };
 }
-// ---------- Infra Check (v3.9.0, sanitized plugin + agent task) ----------
+// ---------- Infra Check (v3.10.0, sanitized plugin + agent task) ----------
 /**
  * Screenshot checks of LAN admin pages: NAS, printer, UniFi, firewall,
  * Proxmox, speedtest. This replaces the old infra_checker.py idea with
@@ -2651,7 +2654,7 @@ function buildDeclaration(identity = NODE_IDENTITY) {
     tools: declaredTools(), connectors: declaredConnectors(),
     agentTasks: declaredAgentTasks(),
     agentCapabilities: AGENT_TASK_DEFS.map((d) => d.type),
-    // v3.9.0 Infra Check declaration (names/booleans only, no IPs/creds).
+    // v3.10.0 Infra Check declaration (names/booleans only, no IPs/creds).
     infraCheck: declaredInfraCheck(),
     // Internal detail for routing/model selection; stripped from the
     // heartbeat body by publicDeclaration().
@@ -3867,6 +3870,116 @@ async function handle(req, res) {
       audit(user.email, "model.deleted", name); saveDb();
       return send(res, 200, { ok: true });
     }
+
+    if (route === "GET /api/models/export") {
+      if (!requireAdmin()) return;
+      const name = url.searchParams.get("name") || "";
+      try {
+        const dir = modelTransfer.ollamaModelsDir(DATA_DIR);
+        const { parsed, files } = await modelTransfer.collectModelFiles(dir, name);
+        const metaPreview = { format: "personalai-model", version: 1, model: parsed.display, exportedAt: new Date().toISOString(), totalBytes: files.reduce((a,f)=>a+f.size,0), files: files.map(({rel,size,sha256})=>({path:rel,size,sha256})) };
+        audit(user.email, "model.export_started", parsed.display); saveDb();
+        res.writeHead(200, { "Content-Type": "application/x-tar", "Content-Disposition": `attachment; filename="${parsed.display.replace(/[^a-zA-Z0-9._-]+/g,"-")}.personalai-model.tar"`, "Content-Length": modelTransfer.exportTarSize(metaPreview), "X-Content-Type-Options": "nosniff" });
+        await modelTransfer.exportModelTar(dir, name, res);
+        audit(user.email, "model.exported", parsed.display); saveDb();
+        return res.end();
+      } catch (e) { if (!res.headersSent) return fail(res, 400, "EXPORT_FAILED", e.message); return res.end(); }
+    }
+    if (route === "GET /api/models/import/status") { if (!requireAuth()) return; return send(res, 200, { import: importState, modelsDir: modelTransfer.ollamaModelsDir(DATA_DIR), diskFreeBytes: modelTransfer.diskFreeBytes(modelTransfer.ollamaModelsDir(DATA_DIR)) }); }
+    if (route === "POST /api/models/import/session") {
+      if (!requireAdmin()) return;
+      const { filename, size, modelName } = await readBody(req);
+      const clean = path.basename(String(filename || ""));
+      if (!/\.(tar|zip|gguf)$/i.test(clean)) return fail(res, 400, "VALIDATION", "Import a .personalai-model.tar, .zip, or .gguf file.");
+      if (!Number.isFinite(size) || size <= 0 || size > modelTransfer.MAX_IMPORT_BYTES()) return fail(res, 400, "VALIDATION", `File size must be 1 byte – ${Math.round(modelTransfer.MAX_IMPORT_BYTES()/1e9)} GB.`);
+      if (/\.gguf$/i.test(clean)) { try { modelTransfer.parseModelName(modelName); } catch (e) { return fail(res, 400, "VALIDATION", `GGUF import needs a model name: ${e.message}`); } }
+      const free = modelTransfer.diskFreeBytes(modelTransfer.ollamaModelsDir(DATA_DIR));
+      if (free !== null && free < size + 64*1024**2) return fail(res, 400, "DISK_FULL", `Not enough disk: need ~${Math.ceil(size/1e9)} GB free, have ${Math.floor(free/1e9)} GB.`);
+      const id = crypto.randomUUID();
+      const dir = path.join(DATA_DIR, "model-imports"); fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, `${id}-${clean}`);
+      fs.writeFileSync(file, "");
+      importSessions.set(id, { file, filename: clean, size, received: 0, modelName: modelName || null, userId: user.id, at: Date.now() });
+      return send(res, 201, { id, received: 0, chunkBytes: 8*1024*1024 });
+    }
+    if (route === "PUT /api/models/import/chunk") {
+      if (!requireAdmin()) return;
+      const session = importSessions.get(url.searchParams.get("id") || "");
+      if (!session || session.userId !== user.id) return fail(res, 404, "NOT_FOUND", "Import session not found — start import again.");
+      const offset = Number(url.searchParams.get("offset"));
+      if (offset !== session.received) return send(res, 409, { error: { code: "OFFSET_MISMATCH", message: `Resume from byte ${session.received}.` }, received: session.received });
+      const ws = fs.createWriteStream(session.file, { flags: "a" });
+      let got = 0;
+      for await (const chunk of req) { got += chunk.length; if (session.received + got > session.size) { ws.destroy(); return fail(res, 400, "VALIDATION", "Chunk exceeds declared file size."); } if (!ws.write(chunk)) await new Promise((r) => ws.once("drain", r)); }
+      await new Promise((r, j) => ws.end((e) => e ? j(e) : r()));
+      session.received += got; session.at = Date.now();
+      importState = { active: true, phase: "uploading", file: session.filename, bytes: session.received, total: session.size, percent: Math.round(session.received/session.size*100), error: null, model: null };
+      return send(res, 200, { received: session.received, percent: importState.percent });
+    }
+    if (route === "POST /api/models/import/complete") {
+      if (!requireAdmin()) return;
+      const { id } = await readBody(req);
+      const session = importSessions.get(id || "");
+      if (!session || session.userId !== user.id) return fail(res, 404, "NOT_FOUND", "Import session not found — start import again.");
+      if (session.received !== session.size) return fail(res, 400, "INCOMPLETE", `Upload incomplete: ${session.received}/${session.size} bytes. Resume upload.`);
+      if (importState.active && importState.phase === "extracting") return fail(res, 409, "IMPORT_ACTIVE", "Another import is extracting.");
+      importSessions.delete(id);
+      void (async () => {
+        importState = { active: true, phase: "extracting", file: session.filename, bytes: 0, total: session.size, percent: 0, error: null, model: null };
+        try {
+          const dir = modelTransfer.ollamaModelsDir(DATA_DIR);
+          const onProgress = (p) => { importState = { ...importState, phase: p.phase, bytes: p.bytes, total: p.total, percent: p.total ? Math.min(100, Math.round(p.bytes/p.total*100)) : null }; };
+          const result = /\.gguf$/i.test(session.filename)
+            ? await modelTransfer.importGguf(dir, session.file, session.modelName, { onProgress })
+            : await modelTransfer.importModelArchive(dir, session.file, { onProgress });
+          declarationCache.at = 0;
+          importState = { active: false, phase: "done", file: session.filename, bytes: session.size, total: session.size, percent: 100, error: null, model: result.model };
+          audit(user.email, "model.imported", `${result.model} from ${session.filename}`); saveDb();
+        } catch (e) {
+          importState = { active: false, phase: "error", file: session.filename, bytes: session.received, total: session.size, percent: null, error: e.message, model: null };
+          audit(user.email, "model.import_failed", `${session.filename}: ${e.message}`); saveDb();
+        } finally { fs.rmSync(session.file, { force: true }); }
+      })();
+      return send(res, 202, { ok: true, import: importState });
+    }
+    if (route === "POST /api/models/import/url") {
+      if (!requireAdmin()) return;
+      const { url: sourceUrl, modelName } = await readBody(req);
+      let parsed; try { parsed = new URL(sourceUrl); } catch { return fail(res, 400, "VALIDATION", "Valid http(s) URL required."); }
+      if (!["http:", "https:"].includes(parsed.protocol)) return fail(res, 400, "VALIDATION", "URL must be http or https.");
+      const filename = path.basename(parsed.pathname) || "model.gguf";
+      if (!/\.(tar|zip|gguf)$/i.test(filename)) return fail(res, 400, "VALIDATION", "URL must end in .tar, .zip, or .gguf.");
+      if (/\.gguf$/i.test(filename)) { try { modelTransfer.parseModelName(modelName); } catch (e) { return fail(res, 400, "VALIDATION", `GGUF import needs a model name: ${e.message}`); } }
+      if (importState.active) return fail(res, 409, "IMPORT_ACTIVE", "Another import is running.");
+      audit(user.email, "model.import_url_started", `${filename} from ${parsed.origin}`); saveDb();
+      void (async () => {
+        const dir = path.join(DATA_DIR, "model-imports"); fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, `${crypto.randomUUID()}-${filename}`);
+        importState = { active: true, phase: "downloading", file: filename, bytes: 0, total: null, percent: null, error: null, model: null };
+        try {
+          const response = await fetch(sourceUrl, { redirect: "follow", signal: AbortSignal.timeout(6*3600*1000) });
+          if (!response.ok || !response.body) throw new Error(`Download failed (${response.status}).`);
+          const total = Number(response.headers.get("content-length")) || null;
+          if (total && total > modelTransfer.MAX_IMPORT_BYTES()) throw new Error("Remote file too large (MODEL_IMPORT_MAX_GB).");
+          const free = modelTransfer.diskFreeBytes(modelTransfer.ollamaModelsDir(DATA_DIR));
+          if (total && free !== null && free < total + 64*1024**2) throw new Error(`Not enough disk for ${Math.ceil(total/1e9)} GB download.`);
+          const ws = fs.createWriteStream(file); let got = 0;
+          for await (const chunk of response.body) { got += chunk.length; if (got > modelTransfer.MAX_IMPORT_BYTES()) { ws.destroy(); throw new Error("Remote file too large (MODEL_IMPORT_MAX_GB)."); } if (!ws.write(chunk)) await new Promise((r) => ws.once("drain", r)); importState = { ...importState, bytes: got, total, percent: total ? Math.round(got/total*100) : null }; }
+          await new Promise((r, j) => ws.end((e) => e ? j(e) : r()));
+          importState = { ...importState, phase: "extracting", bytes: 0, total: got, percent: 0 };
+          const modelsDir = modelTransfer.ollamaModelsDir(DATA_DIR);
+          const onProgress = (p) => { importState = { ...importState, phase: p.phase, bytes: p.bytes, total: p.total, percent: p.total ? Math.min(100, Math.round(p.bytes/p.total*100)) : null }; };
+          const result = /\.gguf$/i.test(filename) ? await modelTransfer.importGguf(modelsDir, file, modelName, { onProgress }) : await modelTransfer.importModelArchive(modelsDir, file, { onProgress });
+          declarationCache.at = 0;
+          importState = { active: false, phase: "done", file: filename, bytes: got, total: got, percent: 100, error: null, model: result.model };
+          audit(user.email, "model.imported", `${result.model} from URL ${parsed.origin}`); saveDb();
+        } catch (e) {
+          importState = { active: false, phase: "error", file: filename, bytes: importState.bytes, total: importState.total, percent: null, error: e.message, model: null };
+          audit(user.email, "model.import_failed", `${filename}: ${e.message}`); saveDb();
+        } finally { fs.rmSync(file, { force: true }); }
+      })();
+      return send(res, 202, { ok: true, import: importState });
+    }
     if (route === "POST /api/providers") {
       if (!requireAdmin()) return;
       const { name, baseUrl, apiKey, model } = await readBody(req);
@@ -4313,7 +4426,7 @@ module.exports = {
   _normalizeNodeKind: normalizeNodeKind, _nodeCapabilities: nodeCapabilities,
   _buildDeclaration: buildDeclaration, _refreshDeclaration: refreshDeclaration,
   _selectModelForJob: selectModelForJob, _evaluateJobForNode: evaluateJobForNode,
-  _bestLocalModel: bestLocalModel, _modelSizeB: modelSizeB,
+  _bestLocalModel: bestLocalModel, _modelTransfer: modelTransfer, _modelSizeB: modelSizeB,
   _invalidateDeclarationCache: () => { declarationCache.at = 0; },
   _bridgeIdleMinutes: bridgeIdleMinutes,
   _plugins: () => PLUGINS, _pluginErrors: () => PLUGIN_LOAD.errors,
@@ -4338,7 +4451,7 @@ module.exports = {
   _executeAgentTask: executeAgentTask, _declaredAgentTasks: declaredAgentTasks,
   _normalizeAgentTaskType: normalizeAgentTaskType, _agentTaskDefs: AGENT_TASK_DEFS,
   _runCommand: runCommand, _commandExists: commandExists,
-  // v3.9.0 Infra Check (test hooks)
+  // v3.10.0 Infra Check (test hooks)
   _declaredInfraCheck: declaredInfraCheck, _infraTargetDefs: INFRA_TARGET_DEFS,
   _normalizeInfraTargets: normalizeInfraTargets, _infraDailyDue: infraDailyDue,
   _infraDailyConfig: infraDailyConfig, _runInfraDailyIfDue: runInfraDailyIfDue,

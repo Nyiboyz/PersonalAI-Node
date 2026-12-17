@@ -484,7 +484,7 @@ OLLAMA_KEEP_ALIVE=30m
 OLLAMA_WARMUP=1
 OLLAMA_WARMUP_MODEL=
 CHAT_HISTORY_MAX_MESSAGES=24
-# Infra Check (v3.9.0, optional): NAS/printer/UniFi/firewall/Proxmox/
+# Infra Check (v3.10.0, optional): NAS/printer/UniFi/firewall/Proxmox/
 # speedtest screenshot checks. Fill values HERE only (this .env is
 # chmod 600, never commit/share it). Empty = target off.
 # Guide: docs/INFRA-CHECK.md
@@ -656,11 +656,11 @@ main(){
       printf 'OLLAMA_TIMEOUT_MS=900000\n' >> "$INSTALL_DIR/.env"
       say "   Added OLLAMA_TIMEOUT_MS=900000 to .env (v3.8.0 long-reply timeout fix)."
     fi
-    # v3.9.0: backfill empty Infra Check placeholders (values stay
+    # v3.10.0: backfill empty Infra Check placeholders (values stay
     # owner-filled in .env only; existing INFRA_* lines are kept).
     if ! grep -q '^INFRA_NAS_URL=' "$INSTALL_DIR/.env"; then
       cat >> "$INSTALL_DIR/.env" <<'INFRAEOF'
-# Infra Check (v3.9.0, optional): fill in .env only, never commit.
+# Infra Check (v3.10.0, optional): fill in .env only, never commit.
 # Guide: docs/INFRA-CHECK.md
 INFRA_NAS_URL=
 INFRA_NAS_USERNAME=
@@ -681,7 +681,7 @@ INFRA_SPEEDTEST_URL=
 INFRA_CHECK_DAILY_TIME=
 INFRA_CHECK_DAILY_TARGETS=
 INFRAEOF
-      say "   Added empty INFRA_* placeholders to .env (v3.9.0 Infra Check; fill only the targets you use)."
+      say "   Added empty INFRA_* placeholders to .env (v3.10.0 Infra Check; fill only the targets you use)."
     fi
     check_disk_for_build
     grep -q '^BROWSER_WS_ENDPOINT=ws://browser' "$INSTALL_DIR/.env" && BROWSER_PROFILE=1

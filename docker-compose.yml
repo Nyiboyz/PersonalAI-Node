@@ -18,6 +18,7 @@ services:
     environment:
       NODE_SECRET: "${NODE_SECRET:-}"
       OLLAMA_URL: "http://ollama:11434"
+      OLLAMA_MODELS_DIR: "/ollama-data/models"
       # Local chat speed (v3.8.0: timeout default 900000 — old 300000 killed
       # long replies at 300s; token progress extends the deadline). These MUST be listed here or .env
       # values never reach the app container (pre-v3.7.0 bug).
@@ -41,7 +42,7 @@ services:
       COMFY_CHECKPOINT: "${COMFY_CHECKPOINT:-sd_xl_base_1.0.safetensors}"
       # Optional remote Playwright server instead of bundled Chromium:
       BROWSER_WS_ENDPOINT: "${BROWSER_WS_ENDPOINT:-}"
-      # Infra Check (v3.9.0): LAN screenshot checks. Values live ONLY in
+      # Infra Check (v3.10.0): LAN screenshot checks. Values live ONLY in
       # .env (chmod 600) / {{secret:}} refs — never in git/plugin files.
       # Empty = target not configured. See docs/INFRA-CHECK.md.
       INFRA_NAS_URL: "${INFRA_NAS_URL:-}"
@@ -108,6 +109,9 @@ services:
       # Docker partition and filled during model pull (live 2026-12-16).
       # Installer sets PAI_DATA_DIR to the largest writable partition.
       - "${PAI_DATA_DIR:-./data}/app-data:/data"
+      # Shared with ollama service so Models page can Import/Export
+      # model files (manifests+blobs) without re-downloading (v3.10).
+      - "${PAI_DATA_DIR:-./data}/ollama-data:/ollama-data"
       # Drop-in plugins (see docs/PLUGINS.md). Read-only; restart app to load.
       - ./plugins:/app/plugins:ro
     depends_on:

@@ -217,7 +217,7 @@ A chat job payload may restrict tools for that one job:
   Disabled/`never`/unknown tools fail the job with that honest error;
   no chat model is needed.
 
-### Agent Tasks (v3.8.0, infra_check v3.9.0)
+### Agent Tasks (v3.8.0, infra_check v3.10.0)
 
 Job type `agent_task`, payload `{taskType, args, approved?,
 scheduleId?, scheduled?}`. Task types: `net_speed` (ping + small-file
@@ -228,7 +228,7 @@ base64 PNG in the result for Telegram), `python` + `shell`
 (**approval-gated**: payload `approved:true` after owner approval, or
 the Worker approval round-trip; otherwise `APPROVAL_REQUIRED` and
 nothing runs), `installed_tools`, `infra_check` (**approval-gated**,
-v3.9.0: NAS/printer/UniFi/firewall/Proxmox/speedtest headless-browser
+v3.10.0: NAS/printer/UniFi/firewall/Proxmox/speedtest headless-browser
 screenshot checks; URLs/credentials only from Node `.env`/secret refs,
 args pick target names only; declaration `infraCheck.targets` carries
 configured booleans, never IPs/credentials; result adds
