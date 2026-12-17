@@ -56,7 +56,7 @@ carries the declaration:
 {
   "nodeId": "proxmox-home", "name": "Proxmox Home", "kind": "proxmox",
   "models": ["qwen3:14b", "qwen2.5-coder:7b", "cloud-model-x"],
-  "capabilities": ["chat", "browser", "screenshot", "code", "custom", "image", "agent_task"],
+  "capabilities": ["chat", "browser", "screenshot", "code", "custom", "image", "agent_task", "model_export", "model_import"],
   "agentCapabilities": ["net_speed", "system_info", "printers", "devices",
     "screenshot", "python", "shell", "installed_tools"],
   "agentTasks": [{"type": "net_speed", "name": "Network speed",
@@ -89,6 +89,7 @@ carries the declaration:
   | `custom` | at least one enabled custom tool is defined |
   | `image` | image tool enabled **and** ComfyUI URL or cloud provider configured |
   | `agent_task` | always (v3.8.0 Agent Tasks); per-task `available`/`approvalRequired`/`reason` in `agentTasks` |
+  | `model_export` / `model_import` | always (v3.11.0 Worker-mediated model transfer; a missing model/disk problem fails that one job honestly) |
 
   Tools set to **never**/disabled in Settings → Tools remove the
   capability. "ask" still counts.
@@ -240,6 +241,41 @@ screenshotBase64?}` — `unavailable` is an honest completed result
 (e.g. no CUPS/desktop in the container), not a crash. No chat model
 is needed (`modelUsed: null`). The same tasks run from the Node UI
 Agent Tasks page, which also shows history and local schedules.
+
+### Worker-mediated model export/import (v3.11.0, no Twingate)
+
+So the Worker web UI **Export** button works without direct/Twingate
+access to the Node, the Node declares `model_export` + `model_import`
+capabilities and runs two bridge job types (super-admin only on the
+Worker; jobs arrive over the pairing-authenticated claim channel,
+which is the approval — every transfer is audit-logged on the Node):
+
+- `model_export`, payload `{transferId, model}` — the Node builds
+  `<model>.personalai-model.tar` to a temp file in its data dir,
+  hashes it, and uploads it **to the Worker** in 8 MB chunks:
+  `POST /api/node/model-transfer/:transferId/chunk?index=N` with
+  headers `x-node-secret` + `x-node-id` + `x-chunk-sha256`, raw body,
+  indexes in order, each chunk retried up to 3 times. Then
+  `POST /api/node/model-transfer/:transferId/complete`
+  `{chunks, totalBytes, sha256, filename}`. Job result
+  `{transferId, filename, totalBytes, sha256}` — the Worker UI shows
+  the download, no URL comes back. Progress rides the busy heartbeat
+  (`phase: exporting/uploading/completing`, bytes/total/percent/chunk)
+  and the Node log (~every 10%).
+- `model_import`, payload `{transferId, modelName?}` — the Node
+  fetches `GET /api/node/model-transfer/:transferId/meta`
+  (`{filename, totalBytes, sha256, chunks, chunkBytes?, model?}`),
+  downloads `GET .../part?index=N` parts in order (same retries),
+  assembles a temp file, verifies the whole-file SHA-256 **before**
+  importing anything, then imports the .tar/.zip archive (or .gguf
+  under `modelName`).
+
+Temp files (`<data dir>/model-transfers/`) are always deleted —
+success, failure, or checksum mismatch. Export needs roughly the
+model's size free in the data dir; import honours
+`MODEL_IMPORT_MAX_GB` (default 100). No chat model is needed for
+either job (`modelUsed: null`); `payload.model` on export is the
+transfer target, not a chat-model request.
 
 ### Model choice when the job does not pin one (heuristics)
 

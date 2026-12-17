@@ -1,6 +1,11 @@
 "use strict";
 /**
- * PersonalAI Node v3.10.0 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
+ * PersonalAI Node v3.11.0 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
+ * v3.11.0: Worker-mediated model export/import (bridge jobs model_export/model_import):
+ * Worker web UI Export triggers this Node to upload the model tar to the Worker in
+ * 8 MB pairing-authenticated chunks — no Twingate/direct Node access needed; import
+ * downloads parts from the Worker, verifies sha256, then imports. See
+ * src/worker-model-transfer.js for the exact contract.
  * v3.10.0: sanitized Infra Check plugin + agent task (NAS/printer/UniFi/firewall/Proxmox/speedtest
  * headless-Playwright screenshot checks; URLs/credentials ONLY from Node .env / {{secret:}} refs,
  * never plugin files, job args, declarations or results; approval-gated; daily schedule option).
@@ -27,8 +32,9 @@ const { execFile, spawn } = require("node:child_process");
 const os = require("node:os");
 const vm = require("node:vm");
 
-const VERSION = "3.10.0";
+const VERSION = "3.11.0";
 const modelTransfer = require("./model-transfer");
+const workerModelTransfer = require("./worker-model-transfer");
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");
 const OLLAMA_URL = (process.env.OLLAMA_URL || "http://ollama:11434").replace(/\/$/, "");
 // --- chat generation settings (v3.7.0, all clamped to sane ranges) ---
@@ -2604,8 +2610,8 @@ async function executeAgentTask(user, taskTypeRaw, args = {}, opts = {}) {
  * interactive approval; restricted jobs (allowedTools present) ask
  * the owner via the Worker instead (see bridge notes).
  */
-const CAPABILITY_ORDER = ["chat", "browser", "screenshot", "code", "custom", "image", "agent_task"];
-const JOB_TYPE_CAPABILITY = { chat: "chat", browser: "browser", screenshot: "screenshot", code: "code", custom: "custom", image: "image", agent_task: "agent_task", agent: "agent_task" };
+const CAPABILITY_ORDER = ["chat", "browser", "screenshot", "code", "custom", "image", "agent_task", "model_export", "model_import"];
+const JOB_TYPE_CAPABILITY = { chat: "chat", browser: "browser", screenshot: "screenshot", code: "code", custom: "custom", image: "image", agent_task: "agent_task", agent: "agent_task", model_export: "model_export", model_import: "model_import" };
 const DECLARATION_REFRESH_MS = 60_000;
 let declarationCache = { at: 0, localModels: [], ollamaOnline: false };
 let browserAvailabilityCache = null;
@@ -2637,7 +2643,13 @@ function nodeCapabilities({ localModels = declarationCache.localModels, cloudPro
     // v3.8.0 Agent Tasks: always declared (system_info/net_speed/etc.
     // work on every Node); per-task availability + approval flags are
     // in declaration.agentTasks so the Worker can route honestly.
-    agent_task: true
+    agent_task: true,
+    // v3.11.0 Worker-mediated model transfer: always declared (the
+    // code path exists on every Node; a missing model/disk problem
+    // fails that one job honestly). Worker UI Export/Import buttons
+    // route by these capabilities.
+    model_export: true,
+    model_import: true
   };
   return CAPABILITY_ORDER.filter((capability) => available[capability]);
 }
@@ -2791,6 +2803,7 @@ function jobNeedsModel(job) {
     case "code": return !payload.command;
     case "custom": return !(payload.toolId || payload.tool || payload.toolName || payload.name);
     case "agent_task": case "agent": return false; // diagnostics/code run directly, no model
+    case "model_export": case "model_import": return false; // payload.model is the transfer target, not a chat model
     default: return false; // image + unknown types need no chat model
   }
 }
@@ -2823,7 +2836,27 @@ function evaluateJobForNode(job, declaration) {
  *        {id, type, payload, nodeId?, model?, capability?}
  *        (bare or wrapped as {job:{...}})
  *        type: chat | browser | screenshot | code | custom | image | tool_test | agent_task
+ *              | model_export | model_import (v3.11.0)
  *        agent_task payload {taskType, args, approved?, scheduleId?} (v3.8.0)
+ *        model_export payload {transferId, model}: build the model tar
+ *          on this Node and upload it to the Worker in 8 MB chunks
+ *          (POST /api/node/model-transfer/:id/chunk?index=N, headers
+ *          x-node-secret/x-node-id/x-chunk-sha256, raw body, each chunk
+ *          retried 3x), then POST .../complete {chunks,totalBytes,
+ *          sha256,filename}. Result {transferId,filename,totalBytes,
+ *          sha256}; the Worker UI shows the download (no URL needed).
+ *          This is how Worker web Export works with NO Twingate/direct
+ *          access to the Node — the Node only dials out.
+ *        model_import payload {transferId, modelName?}: GET
+ *          /api/node/model-transfer/:id/meta, download parts
+ *          GET .../part?index=N, assemble, verify sha256, import
+ *          (.tar/.zip archive or .gguf + modelName).
+ *        Approval: the Worker only queues model_export/model_import
+ *          for its super-admin and jobs only arrive over this pairing-
+ *          authenticated claim channel, so that IS the approval (the
+ *          Node cannot see the Worker user). Every transfer is
+ *          audit-logged locally (model.export_worker_* /
+ *          model.import_worker_*).
  *        chat payload may carry allowedTools:[ids] +
  *        toolPolicies:{id:"auto"|"ask"|"never"} (v3.6, see below);
  *        tool_test payload is {toolId, args} (single preapproved tool)
@@ -2916,6 +2949,13 @@ function bridgeConfig(overrides = {}) {
     // Worker approval round-trip for "ask" tools in restricted jobs:
     // poll every 3s for up to 10 minutes (overridable for tests).
     approvalPollMs: overrides.approvalPollMs ?? 3000,
+    // v3.11.0 model transfer tuning (overrides only; defaults are the
+    // contract: 8 MB chunks, 3 retries/chunk, 300s per chunk).
+    modelTransferChunkBytes: overrides.modelTransferChunkBytes,
+    modelTransferRetryDelayMs: overrides.modelTransferRetryDelayMs,
+    modelTransferTimeoutMs: overrides.modelTransferTimeoutMs,
+    modelTransferModelsDir: overrides.modelTransferModelsDir,
+    modelTransferDataDir: overrides.modelTransferDataDir,
     approvalTimeoutMs: overrides.approvalTimeoutMs ?? 10 * 60 * 1000,
     instaboxApiKey: String(overrides.instaboxApiKey ?? process.env.INSTABOX_API_KEY ?? ""),
     instaboxMachineId: String(overrides.instaboxMachineId ?? process.env.INSTABOX_MACHINE_ID ?? ""),
@@ -2992,7 +3032,11 @@ async function bridgeHeartbeat(cfg, status, progress = null) {
           partial: progress.partial || "", partialChunk: progress.partialChunk || "",
           partialLength: progress.partialLength || 0, chunkIndex: progress.chunkIndex || 0,
           chunkCount: progress.chunkCount || 0, taskType: progress.taskType || null,
-          detail: progress.detail || "", elapsedMs: progress.elapsedMs || 0, model: progress.model || null }
+          detail: progress.detail || "", elapsedMs: progress.elapsedMs || 0, model: progress.model || null,
+          // v3.11.0 model transfer progress (undefined on chat jobs)
+          bytes: progress.bytes ?? null, total: progress.total ?? null,
+          percent: progress.percent ?? null, transferId: progress.transferId || null,
+          chunk: progress.chunk ?? null, chunks: progress.chunks ?? null }
       }).catch(() => {});
     }
     if (res.ok) { bridge.lastHeartbeatAt = now(); if (bridgeRuntime) bridgeRuntime.lastHeartbeatMs = Date.now(); }
@@ -3313,8 +3357,65 @@ async function executeBridgeJob(job, context = {}) {
       });
       return finish(result);
     }
+    case "model_export":
+    case "model_import": {
+      // v3.11.0 Worker-mediated transfer. Approval = super-admin on
+      // the Worker queueing the job + pairing-authenticated claim
+      // (see bridge contract comment); audit locally either way.
+      const cfg = context.cfg
+        || (context.workerUrl && context.secret ? bridgeConfig(context) : null)
+        || (process.env.WORKER_URL && process.env.NODE_PAIRING_SECRET ? bridgeConfig() : null);
+      if (!cfg || !cfg.workerUrl || !cfg.secret)
+        throw new Error(`${type} needs the Worker bridge configured (WORKER_URL + NODE_PAIRING_SECRET) so this Node can ${type === "model_export" ? "upload to" : "download from"} the Worker.`);
+      const transferId = workerModelTransfer.validateTransferId(obj.transferId);
+      let lastLoggedPercent = -10;
+      const transferOpts = {
+        workerUrl: cfg.workerUrl, secret: cfg.secret, nodeId: cfg.identity.id,
+        fetchImpl: cfg.fetchImpl, transferId,
+        dataDir: cfg.modelTransferDataDir || DATA_DIR,
+        modelsDir: cfg.modelTransferModelsDir || modelTransfer.ollamaModelsDir(DATA_DIR),
+        chunkBytes: cfg.modelTransferChunkBytes,
+        retryDelayMs: cfg.modelTransferRetryDelayMs,
+        chunkTimeoutMs: cfg.modelTransferTimeoutMs,
+        log: cfg.log || ((...args) => console.log(...args)),
+        onProgress: (info) => {
+          jobContext.onProgress?.({ ...info, tokens: 0 });
+          // Log progress lines, throttled to ~every 10% (a multi-GB
+          // model is hundreds of chunks; one line per chunk floods).
+          if (info.percent !== null && info.percent !== undefined
+              && (info.percent >= lastLoggedPercent + 10 || info.phase === "done")) {
+            lastLoggedPercent = info.percent;
+            (cfg.log || console.log)(`[personalai] ${type} ${transferId}: ${info.detail}`);
+          }
+        }
+      };
+      if (type === "model_export") {
+        const model = String(obj.model || "").trim();
+        if (!model) throw new Error("model_export job payload needs {transferId, model}, e.g. model qwen3:4b.");
+        audit(user.email, "model.export_worker_started", `${model} transfer ${transferId} via Worker (super-admin)`); saveDb();
+        try {
+          const result = await workerModelTransfer.exportModelToWorker({ ...transferOpts, model });
+          audit(user.email, "model.exported_worker", `${model} transfer ${transferId} ${result.filename} ${result.totalBytes} bytes sha256 ${result.sha256.slice(0, 12)}`); saveDb();
+          return finish(result);
+        } catch (e) {
+          audit(user.email, "model.export_worker_failed", `${model} transfer ${transferId}: ${e.message}`); saveDb();
+          throw e;
+        }
+      }
+      const modelName = String(obj.modelName || "").trim() || null;
+      audit(user.email, "model.import_worker_started", `transfer ${transferId}${modelName ? ` as ${modelName}` : ""} via Worker (super-admin)`); saveDb();
+      try {
+        const result = await workerModelTransfer.importModelFromWorker({ ...transferOpts, modelName });
+        declarationCache.at = 0; // re-declare models on next heartbeat
+        audit(user.email, "model.imported_worker", `${result.model} transfer ${transferId} from ${result.filename}`); saveDb();
+        return finish(result);
+      } catch (e) {
+        audit(user.email, "model.import_worker_failed", `transfer ${transferId}: ${e.message}`); saveDb();
+        throw e;
+      }
+    }
     default:
-      throw new Error(`Unknown bridge job type: ${type} (expected chat, browser, screenshot, code, custom, image, tool_test or agent_task).`);
+      throw new Error(`Unknown bridge job type: ${type} (expected chat, browser, screenshot, code, custom, image, tool_test, agent_task, model_export or model_import).`);
   }
 }
 
@@ -4455,5 +4556,7 @@ module.exports = {
   _declaredInfraCheck: declaredInfraCheck, _infraTargetDefs: INFRA_TARGET_DEFS,
   _normalizeInfraTargets: normalizeInfraTargets, _infraDailyDue: infraDailyDue,
   _infraDailyConfig: infraDailyConfig, _runInfraDailyIfDue: runInfraDailyIfDue,
-  _resolveInfraRefs: resolveInfraRefs
+  _resolveInfraRefs: resolveInfraRefs,
+  // v3.11.0 Worker-mediated model transfer (test hooks)
+  _workerModelTransfer: workerModelTransfer
 };

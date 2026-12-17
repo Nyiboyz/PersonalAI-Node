@@ -307,7 +307,7 @@ function targetOptions(selected="auto"){
 function shell(content,title){
   $("#root").innerHTML=`<div class="scrim" id="scrim" onclick="closeDrawer()"></div><div id="app">
   <aside id="sidebar">
-    <div class="brand"><div class="orb"></div><div class="brand-text"><b>${esc(state.settings.aiName)}</b><small>VM Edition v3.10.0</small></div></div>
+    <div class="brand"><div class="orb"></div><div class="brand-text"><b>${esc(state.settings.aiName)}</b><small>VM Edition v3.11.0</small></div></div>
     <nav>${NAV.map(([id,icon,label])=>`<button class="${state.page===id?"active":""}" onclick="go('${id}')">${icon}<span class="label">${label}</span></button>`).join("")}</nav>
     <div class="themes" id="themes"></div>
     <div class="small muted" style="padding:0 8px">${esc(state.user.name)} · ${esc(state.user.role)}<br>

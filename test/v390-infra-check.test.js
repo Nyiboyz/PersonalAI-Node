@@ -105,7 +105,7 @@ before(async () => {
 after(() => { server.closeAllConnections?.(); server.close(); });
 
 test("v3.10.0 plugin loads: ask-policy agent-task tool, no IPs/credentials in plugin files", () => {
-  assert.equal(app.VERSION, "3.10.0");
+  assert.equal(app.VERSION, "3.11.0");
   assert.ok(app._plugins().some((p) => p.id === "infra-check"));
   const tool = app._allTools().find((t) => t.id === "plugin:infra-check:run");
   assert.ok(tool);
@@ -388,6 +388,6 @@ test("static audit: compose/install/docs/UI carry infra wiring, placeholders onl
     "rotate those device", "approved:true"])
     assert.ok(guide.includes(needle), `guide missing ${needle}`);
   const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
-  for (const needle of ["infra_check", "Infra Check targets", "VM Edition v3.10.0"])
+  for (const needle of ["infra_check", "Infra Check targets", "VM Edition v3.11.0"])
     assert.ok(html.includes(needle), `UI missing ${needle}`);
 });

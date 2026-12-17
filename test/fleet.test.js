@@ -221,7 +221,7 @@ test("declaration heartbeat + claim headers + result modelUsed/nodeId", async ()
   assert.equal(heartbeat.kind, "proxmox");
   for (const model of [...ollama.models, "cloud-model-x"])
     assert.ok(heartbeat.models.includes(model), `declared model ${model}`);
-  assert.deepEqual(heartbeat.capabilities, ["chat", "browser", "screenshot", "code", "custom", "image", "agent_task"]);
+  assert.deepEqual(heartbeat.capabilities, ["chat", "browser", "screenshot", "code", "custom", "image", "agent_task", "model_export", "model_import"]);
   assert.ok(!JSON.stringify(heartbeat).includes("test-cloud-key"), "no keys in declaration");
   // Status API + /api/me + Settings UI show identity, never secrets.
   const status = await call("GET", "/api/bridge/status", null, owner);
@@ -234,7 +234,7 @@ test("declaration heartbeat + claim headers + result modelUsed/nodeId", async ()
   const html = await (await fetch(base + "/")).text();
   assert.match(html, /Node identity \(fleet\)/);
   assert.match(html, /NODE_KIND/);
-  assert.match(html, /VM Edition v3.10.0/);
+  assert.match(html, /VM Edition v3.11.0/);
   assert.ok(!html.includes(PAIRING_SECRET));
   await mod._stopBridge();
 });

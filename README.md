@@ -342,9 +342,11 @@ Node VM isolated, and treat sandbox/custom-tool execution as powerful.
 
 Copyright (c) 2026 Kyaw Nyi Nyi Maung. All rights reserved — see [LICENSE](LICENSE). This repo is public for installer access; no open-source licence is granted.
 
-## Model Import / Export (v3.10.0)
+## Model Import / Export (v3.10.0, Worker-mediated v3.11.0)
 Slow download? Move models between machines without re-downloading:
-- **Export:** Models page → ⬆ Export next to a model → downloads `<model>.personalai-model.tar` (manifest + blobs + per-file SHA-256 checksums).
-- **Import:** Models page → 📦 Import → choose the .tar (or .zip same layout, or a single .gguf + model name), or paste a URL. Upload is chunked (8 MB) with progress and resume-on-retry; checksums and free disk are verified before anything is committed.
-- Owner/admin only; every import/export is audit-logged. Size limit `MODEL_IMPORT_MAX_GB` (default 100).
+- **Export from the Worker web UI (v3.11.0, no Twingate needed):** press Export in the Worker → it queues a `model_export` bridge job → this Node builds `<model>.personalai-model.tar` and uploads it **to the Worker** outbound-only in 8 MB chunks (pairing-authenticated, per-chunk SHA-256, each chunk retried 3×, progress in the heartbeat/log). The Worker UI then shows the finished transfer for download. You no longer need direct/Twingate access to the Node UI just to export a model.
+- **Import from the Worker (v3.11.0):** a `model_import` bridge job makes this Node download the model parts from the Worker, verify the whole-file SHA-256, then import (.tar/.zip, or .gguf + model name). Nothing is imported if verification fails.
+- **Export in the Node UI:** Models page → ⬆ Export next to a model → downloads `<model>.personalai-model.tar` (manifest + blobs + per-file SHA-256 checksums).
+- **Import in the Node UI:** Models page → 📦 Import → choose the .tar (or .zip same layout, or a single .gguf + model name), or paste a URL. Upload is chunked (8 MB) with progress and resume-on-retry; checksums and free disk are verified before anything is committed.
+- Owner/admin only in the Node UI; Worker transfers are super-admin only on the Worker and arrive over the pairing-authenticated bridge — every import/export is audit-logged on the Node. Size limit `MODEL_IMPORT_MAX_GB` (default 100). Temp transfer files live in the data dir (`model-transfers/`) and are always deleted afterwards; export needs roughly the model's size free there.
 - Docker: app shares the `ollama-data` bind mount at `/ollama-data` (`OLLAMA_MODELS_DIR=/ollama-data/models`) — keep that volume line in docker-compose.yml.

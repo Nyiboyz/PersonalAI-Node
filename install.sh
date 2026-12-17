@@ -21,7 +21,7 @@
 #   PAI_NO_PULL=1 never git pull (protects local edits, e.g. a sed fix,
 #     from being overwritten by an older GitHub copy)
 set -uo pipefail
-VERSION="3.10.1-fast-install"
+VERSION="3.11.0"
 REPO="${PAI_REPO:-https://github.com/Nyiboyz/PersonalAI-Node.git}"
 BRANCH="${PAI_BRANCH:-main}"
 INSTALL_DIR="${PAI_DIR:-$HOME/personalai-node}"
