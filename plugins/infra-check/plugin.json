@@ -1,0 +1,19 @@
+{
+  "id": "infra-check",
+  "name": "Infra Check",
+  "version": "1.0.0",
+  "description": "Sanitized LAN infra screenshot checks (NAS, printer, UniFi, firewall, Proxmox, speedtest) via headless Playwright. Target URLs/usernames/passwords come ONLY from the Node .env (INFRA_NAS_URL, INFRA_PRINTER_URL, INFRA_UNIFI_URL, INFRA_FIREWALL_URL, INFRA_PROXMOX_URL, INFRA_SPEEDTEST_URL and matching _USERNAME/_PASSWORD, optionally {{secret:name}} refs) — this file contains no IPs and no credentials, only env var names. Setup: docs/INFRA-CHECK.md. Approval policy ask; daily schedule supported.",
+  "tools": [
+    {
+      "id": "run",
+      "name": "Run infra check",
+      "description": "Screenshot-check env-configured NAS/printer/UniFi/firewall/Proxmox/speedtest pages (logs in when credentials are configured in Node .env). Args: targets = comma list of nas,printer,unifi,firewall,proxmox,speedtest or all configured. Never pass URLs or credentials as args — they are rejected; config lives only in Node .env. Owner approval required each run (or daily schedule).",
+      "kind": "agent-task",
+      "agentTask": "infra_check",
+      "policy": "ask",
+      "enabled": true,
+      "params": { "targets": "string?" }
+    }
+  ],
+  "connectors": []
+}

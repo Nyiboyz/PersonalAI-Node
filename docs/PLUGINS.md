@@ -70,6 +70,12 @@ Tool kinds:
   `allowlist` only), no filesystem/process/network beyond the allowlist,
   10 s timeout. `return` any JSON value.
 - **mcp** — call one tool on an MCP server (http or stdio command).
+- **agent-task** — run a native Node agent task (`"agentTask":
+  "infra_check"`). Policy must be `ask` or `never` (never `auto`):
+  native tasks can touch the LAN/run code, so the owner approves
+  each chat use. Example: `plugins/infra-check` (sanitized LAN
+  screenshot checks; config only from Node `.env`, see
+  [INFRA-CHECK.md](INFRA-CHECK.md)).
 - **connectors[]** — MCP starters shown in the Connectors page; the owner
   adds one there and clicks **Discover** to import all its tools at once.
   This is the fastest way to add a whole service (dozens of tools).
@@ -105,3 +111,6 @@ log warning; they never block startup.
 - `plugins/example-echo` — enabled JS tools (echo, word-count). Copy me.
 - `plugins/example-webhook` — disabled webhook template.
 - `plugins/example-mcp` — MCP connector-starter template.
+- `plugins/infra-check` — Infra Check (agent-task, enabled, ask):
+  NAS/printer/UniFi/firewall/Proxmox/speedtest screenshot checks.
+  No IPs/credentials in the plugin; set `INFRA_*` in Node `.env`.

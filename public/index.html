@@ -307,7 +307,7 @@ function targetOptions(selected="auto"){
 function shell(content,title){
   $("#root").innerHTML=`<div class="scrim" id="scrim" onclick="closeDrawer()"></div><div id="app">
   <aside id="sidebar">
-    <div class="brand"><div class="orb"></div><div class="brand-text"><b>${esc(state.settings.aiName)}</b><small>VM Edition v3.8.0</small></div></div>
+    <div class="brand"><div class="orb"></div><div class="brand-text"><b>${esc(state.settings.aiName)}</b><small>VM Edition v3.9.0</small></div></div>
     <nav>${NAV.map(([id,icon,label])=>`<button class="${state.page===id?"active":""}" onclick="go('${id}')">${icon}<span class="label">${label}</span></button>`).join("")}</nav>
     <div class="themes" id="themes"></div>
     <div class="small muted" style="padding:0 8px">${esc(state.user.name)} · ${esc(state.user.role)}<br>
@@ -965,18 +965,25 @@ async function restoreBackup(){
   showModal("Restore report",`<pre>${esc(JSON.stringify(r.report,null,2))}</pre>`);render();}catch(e){toast(e.message,true);}
 }
 // ---------- Agent Tasks (v3.8.0) ----------
-const AGENT_ICONS={net_speed:"🌐",system_info:"🖥️",printers:"🖨️",devices:"🔌",screenshot:"📸",python:"🐍",shell:"💻",installed_tools:"🧰"};
+const AGENT_ICONS={net_speed:"🌐",system_info:"🖥️",printers:"🖨️",devices:"🔌",screenshot:"📸",python:"🐍",shell:"💻",installed_tools:"🧰",infra_check:"🩺"};
 const AGENT_EXAMPLES={net_speed:'{}',system_info:'{}',printers:'{}',devices:'{}',
   screenshot:'{"url":"https://example.com"}',python:'{"code":"print(1+1)"}',
-  shell:'{"command":"ls -la"}',installed_tools:'{}'};
+  shell:'{"command":"ls -la"}',installed_tools:'{}',
+  infra_check:'{"targets":"all"}'};
 async function renderAgent(){
   const r=await api("GET","/api/agent-tasks");
   state.agent=r;
   shell(`<div class="card"><h3>🤖 Agent Tasks on this Node</h3>
   <p class="muted">Diagnostics and approved code the Worker/Telegram can dispatch to this machine
-  (job type <code>agent_task</code>). 🔐 tasks (Python/shell) never run without owner approval.
+  (job type <code>agent_task</code>). 🔐 tasks (Python/shell/Infra check) never run without owner approval.
   Scheduled Agent Tasks are created in the Worker and dispatched here; local scheduled chat tasks are listed below too.</p>
   <div class="chips">${r.capabilities.map(t=>`<span class="badge ${t.available?"ok":"warn"}">${AGENT_ICONS[t.type]||"🤖"} ${esc(t.type)}${t.approvalRequired?" 🔐":""}${t.available?"":" · unavailable"}</span>`).join("")}</div></div>
+  ${r.infraCheck?`<div class="card" style="margin-top:12px"><h3>🩺 Infra Check targets</h3>
+  <p class="muted">NAS / printer / UniFi / firewall / Proxmox / speedtest screenshot checks.
+  URLs &amp; credentials live only in the Node <code>.env</code> (<code>INFRA_*_URL/USERNAME/PASSWORD</code>) — never shown here.
+  ${r.infraCheck.browserAvailable?"Browser ready.":"⚠️ No browser yet — enable the browser profile (see docs/INFRA-CHECK.md)."}
+  Daily: Worker schedule <b>or</b> <code>INFRA_CHECK_DAILY_TIME</code> in .env${r.infraCheck.schedule?.localDailyEnabled?` (on, ${esc(r.infraCheck.schedule.localDailyTime)} Yangon)`:" (off)"} — use one, not both.</p>
+  <div class="chips">${r.infraCheck.targets.map(t=>`<span class="badge ${t.configured?"ok":"warn"}">${esc(t.label)}${t.configured?(t.hasCredentials?" · configured + login":" · configured"):" · not configured"}</span>`).join("")}</div></div>`:""}
   <div class="grid">${r.capabilities.map(t=>`<div class="card">
     <b>${AGENT_ICONS[t.type]||"🤖"} ${esc(t.name)}</b>
     <span class="badge ${t.available?"ok":"warn"}">${t.available?"available":"unavailable"}</span>
@@ -1005,14 +1012,18 @@ async function runAgentTask(type,approvalRequired){
   let approved=false;
   if(approvalRequired){
     approved=await approvalModal("Approve agent task?",
-      `${type} will run code on this Node with: ${JSON.stringify(args).slice(0,400)}`);
+      type==="infra_check"
+        ? `Infra check will open the env-configured target pages in a headless browser, log in where credentials are set in Node .env, and return screenshots. Targets: ${JSON.stringify(args.targets??"all configured").slice(0,200)}`
+        : `${type} will run code on this Node with: ${JSON.stringify(args).slice(0,400)}`);
     if(!approved){toast("Not approved — nothing ran.");return;}
   }
   toast(`Running ${type}…`);
   try{
     const r=await api("POST","/api/agent-tasks/run",{taskType:type,args,approved});
     const res=r.result||{};
-    const shot=res.screenshotBase64?`<img src="data:${esc(res.screenshotMime||"image/png")};base64,${res.screenshotBase64}" alt="screenshot" style="max-width:100%;border-radius:12px">`:"";
+    const shots=(res.screenshots&&res.screenshots.length?res.screenshots.filter(x=>x.base64)
+      :res.screenshotBase64?[{label:"screenshot",mime:res.screenshotMime||"image/png",base64:res.screenshotBase64}]:[]);
+    const shot=shots.map(x=>`<div><b>${esc(x.label||x.target||"screenshot")}</b><br><img src="data:${esc(x.mime||"image/png")};base64,${x.base64}" alt="screenshot" style="max-width:100%;border-radius:12px"></div>`).join("");
     showModal(`${type} — ${res.status||"done"}`,`${shot}<pre>${esc(res.summary||JSON.stringify(res,null,2))}</pre>
       <details><summary>Structured data</summary><pre>${esc(JSON.stringify(res.data||{},null,2).slice(0,6000))}</pre></details>`);
     toast(res.status==="unavailable"?`${type}: unavailable (see explanation).`:`${type} finished.`,res.status==="unavailable");

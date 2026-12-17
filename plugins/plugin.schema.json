@@ -1,1 +1,159 @@
-{"$schema":"http://json-schema.org/draft-07/schema#","properties":{"connectors":{"description":"MCP connector starters shown in Connectors page (owner adds + discovers tools).","items":{"properties":{"command":{"type":"string"},"headers":{"type":"object"},"name":{"type":"string"},"note":{"type":"string"},"transport":{"enum":["http","stdio"]},"url":{"type":"string"}},"required":["name","transport"],"type":"object"},"type":"array"},"description":{"type":"string"},"id":{"description":"Unique slug. Tool ids become plugin:<id>:<tool-id>.","pattern":"^[a-z][a-z0-9-]{1,40}$","type":"string"},"name":{"type":"string"},"tools":{"items":{"properties":{"allowlist":{"description":"js: hostnames fetch() may call.","items":{"type":"string"},"type":"array"},"code":{"description":"js: sandboxed async code, return a value. args + allowlisted fetch only.","type":"string"},"connector":{"description":"mcp: MCP server to call.","properties":{"command":{"type":"string"},"headers":{"type":"object"},"transport":{"enum":["http","stdio"]},"url":{"type":"string"}},"type":"object"},"description":{"type":"string"},"enabled":{"default":true,"type":"boolean"},"headers":{"description":"webhook headers; values may use {{secret:name}}.","type":"object"},"id":{"pattern":"^[a-z][a-z0-9-]{1,40}$","type":"string"},"kind":{"enum":["webhook","js","mcp"]},"mcpTool":{"description":"mcp: tool name on the MCP server (default: tool id).","type":"string"},"method":{"default":"POST","type":"string"},"name":{"type":"string"},"params":{"description":"Map of param name -> type string, e.g. {\"query\":\"string\",\"limit\":\"string?\"} (? = optional).","type":"object"},"policy":{"default":"ask","description":"Approval policy. ask = user approves each chat use. Owner can override in Tools page.","enum":["auto","ask","never"]},"url":{"description":"webhook: public http(s) or localhost URL. Supports {{secret:name}} refs.","type":"string"}},"required":["id","kind"],"type":"object"},"type":"array"},"version":{"type":"string"}},"required":["id","name"],"title":"PersonalAI Node plugin manifest (plugins/<folder>/plugin.json)","type":"object"}
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "connectors": {
+      "description": "MCP connector starters shown in Connectors page (owner adds + discovers tools).",
+      "items": {
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "headers": {
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "transport": {
+            "enum": [
+              "http",
+              "stdio"
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "transport"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "description": {
+      "type": "string"
+    },
+    "id": {
+      "description": "Unique slug. Tool ids become plugin:<id>:<tool-id>.",
+      "pattern": "^[a-z][a-z0-9-]{1,40}$",
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "tools": {
+      "items": {
+        "properties": {
+          "allowlist": {
+            "description": "js: hostnames fetch() may call.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "code": {
+            "description": "js: sandboxed async code, return a value. args + allowlisted fetch only.",
+            "type": "string"
+          },
+          "connector": {
+            "description": "mcp: MCP server to call.",
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "headers": {
+                "type": "object"
+              },
+              "transport": {
+                "enum": [
+                  "http",
+                  "stdio"
+                ]
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "default": true,
+            "type": "boolean"
+          },
+          "headers": {
+            "description": "webhook headers; values may use {{secret:name}}.",
+            "type": "object"
+          },
+          "id": {
+            "pattern": "^[a-z][a-z0-9-]{1,40}$",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "webhook",
+              "js",
+              "mcp",
+              "agent-task"
+            ]
+          },
+          "mcpTool": {
+            "description": "mcp: tool name on the MCP server (default: tool id).",
+            "type": "string"
+          },
+          "method": {
+            "default": "POST",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "params": {
+            "description": "Map of param name -> type string, e.g. {\"query\":\"string\",\"limit\":\"string?\"} (? = optional).",
+            "type": "object"
+          },
+          "policy": {
+            "default": "ask",
+            "description": "Approval policy. ask = user approves each chat use. Owner can override in Tools page.",
+            "enum": [
+              "auto",
+              "ask",
+              "never"
+            ]
+          },
+          "url": {
+            "description": "webhook: public http(s) or localhost URL. Supports {{secret:name}} refs.",
+            "type": "string"
+          },
+          "agentTask": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{1,40}$",
+            "description": "agent-task: native agent task type to run (e.g. infra_check). Policy must be ask|never."
+          }
+        },
+        "required": [
+          "id",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "version": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "id",
+    "name"
+  ],
+  "title": "PersonalAI Node plugin manifest (plugins/<folder>/plugin.json)",
+  "type": "object"
+}

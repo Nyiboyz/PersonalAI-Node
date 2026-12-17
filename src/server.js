@@ -1,6 +1,9 @@
 "use strict";
 /**
- * PersonalAI Node v3.8.0 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
+ * PersonalAI Node v3.9.0 — full VM/VPS edition + Worker wake bridge + fleet identity/declaration + plugin registry
+ * v3.9.0: sanitized Infra Check plugin + agent task (NAS/printer/UniFi/firewall/Proxmox/speedtest
+ * headless-Playwright screenshot checks; URLs/credentials ONLY from Node .env / {{secret:}} refs,
+ * never plugin files, job args, declarations or results; approval-gated; daily schedule option).
  * v3.8.0: 300s-timeout root fix (900s default, legacy 300000 .env auto-upgraded, token progress
  * extends the deadline — only 120s with NO token errors), chunked long replies + progress
  * keepalive heartbeat, and Agent Tasks (net_speed/system_info/printers/devices/screenshot/
@@ -24,7 +27,7 @@ const { execFile, spawn } = require("node:child_process");
 const os = require("node:os");
 const vm = require("node:vm");
 
-const VERSION = "3.8.0";
+const VERSION = "3.9.0";
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "..", "data");
 const OLLAMA_URL = (process.env.OLLAMA_URL || "http://ollama:11434").replace(/\/$/, "");
 // --- chat generation settings (v3.7.0, all clamped to sane ranges) ---
@@ -251,7 +254,7 @@ function emptyDb() {
   return {
     users: [], workspaces: [], sessions: [], conversations: [], providers: [], audit: [],
     personas: [], memories: [], knowledge: [], images: [], tasks: [], reminders: [],
-    prompts: [], customTools: [], connectors: [], usage: [], approvals: [], secrets: [], agentTasks: [],
+    prompts: [], customTools: [], connectors: [], usage: [], approvals: [], secrets: [], agentTasks: [], infraCheck: {},
     settings: { aiName: "PersonalAI", routing: "manual", telegramChatId: "", comfyUrl: "", embedModel: "", ttsUrl: "", sttUrl: "" },
     toolSettings: {}
   };
@@ -495,8 +498,8 @@ function extractText(filename, buffer) {
 
 // ---------- browser tool (Playwright optional) ----------
 let browserDriverOverride = null; // tests inject a mock driver
-async function getBrowserPage() {
-  if (browserDriverOverride) return browserDriverOverride();
+async function getBrowserPage(options = {}) {
+  if (browserDriverOverride) return browserDriverOverride(options);
   let playwright;
   try { playwright = require("playwright"); }
   catch {
@@ -506,8 +509,18 @@ async function getBrowserPage() {
   const browser = process.env.BROWSER_WS_ENDPOINT
     ? await playwright.chromium.connect(process.env.BROWSER_WS_ENDPOINT)
     : await playwright.chromium.launch({ headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-  return { browser, page, close: async () => { try { await browser.close(); } catch {} } };
+  const viewport = options.viewport || { width: 1280, height: 800 };
+  // Infra Check needs ignoreHTTPSErrors for self-signed LAN admin
+  // consoles (NAS/UniFi/firewall/Proxmox); normal browser tools keep
+  // strict TLS. Only env-configured infra URLs use that context.
+  const context = typeof browser.newContext === "function"
+    ? await browser.newContext({ viewport, ignoreHTTPSErrors: Boolean(options.ignoreHTTPSErrors) })
+    : null;
+  const page = context ? await context.newPage() : await browser.newPage({ viewport });
+  return { browser, page, close: async () => {
+    try { await context?.close(); } catch {}
+    try { await browser.close(); } catch {}
+  } };
 }
 async function browserTool(user, action, args) {
   const session = await getBrowserPage();
@@ -734,7 +747,7 @@ async function mcpCall(connector, method, params) {
 
 // ---------- plugin registry (plugins/*/plugin.json) ----------
 // Drop-in extensibility: each folder under PLUGINS_DIR with a plugin.json
-// manifest declares tools (webhook | js | mcp) and/or MCP connectors.
+// manifest declares tools (webhook | js | mcp | agent-task) and/or MCP connectors.
 // See docs/PLUGINS.md + plugins/plugin.schema.json. Plugin tools appear in
 // the unified registry (Tools page) with the same auto/ask/never approval
 // policies as builtin/custom/MCP tools; default policy is "ask".
@@ -748,7 +761,13 @@ function validatePluginManifest(manifest, folder) {
   if (!manifest.name) errors.push("name required");
   for (const tool of manifest.tools || []) {
     if (!PLUGIN_ID_RE.test(tool.id || "")) errors.push(`tool id "${tool.id}" must be a slug`);
-    if (!["webhook", "js", "mcp"].includes(tool.kind)) errors.push(`tool ${tool.id}: kind must be webhook|js|mcp`);
+    if (!["webhook", "js", "mcp", "agent-task"].includes(tool.kind)) errors.push(`tool ${tool.id}: kind must be webhook|js|mcp|agent-task`);
+    if (tool.kind === "agent-task" && !/^[a-z][a-z0-9_]{1,40}$/.test(tool.agentTask || ""))
+      errors.push(`tool ${tool.id}: agent-task needs agentTask (native task type, e.g. infra_check)`);
+    // Native agent tasks can touch the LAN / run code: never auto-run
+    // from chat. ask (owner approves each use) or never only.
+    if (tool.kind === "agent-task" && tool.policy === "auto")
+      errors.push(`tool ${tool.id}: agent-task policy must be ask|never (never auto)`);
     if (tool.kind === "webhook" && !tool.url) errors.push(`tool ${tool.id}: webhook needs url`);
     if (tool.kind === "js" && !tool.code) errors.push(`tool ${tool.id}: js needs code`);
     if (tool.kind === "mcp" && !(tool.connector?.url || tool.connector?.command)) errors.push(`tool ${tool.id}: mcp needs connector.url or connector.command`);
@@ -935,6 +954,22 @@ async function executeTool(user, toolId, args = {}) {
         const entry = findPluginTool(toolId);
         if (!entry || entry.tool.enabled === false) throw new Error("Plugin tool not found or disabled.");
         const { tool } = entry;
+        if (tool.kind === "agent-task") {
+          // Approval: chat ask-policy approval / direct Node UI run /
+          // Worker tool_test press already happened before executeTool.
+          // Base64 screenshots are stripped here (model/chat context);
+          // the agent_task bridge result carries them for Telegram.
+          const result = await executeAgentTask(user, tool.agentTask, args || {},
+            { approved: true, source: "plugin-tool" });
+          saveDb();
+          return {
+            summary: result.summary, status: result.status, ok: result.ok,
+            taskType: result.taskType, data: result.data, elapsedMs: result.elapsedMs,
+            screenshot: result.data?.checks?.find((c) => c.screenshot)?.screenshot || null,
+            screenshots: (result.screenshots || []).map(({ base64, ...rest }) => rest),
+            screenshotCount: (result.screenshots || []).length
+          };
+        }
         if (tool.kind === "mcp") {
           const connector = { id: `plugin-${entry.plugin.id}`, name: entry.plugin.name,
             transport: tool.connector.transport || (tool.connector.command ? "stdio" : "http"),
@@ -1680,6 +1715,10 @@ function startCron() {
       audit("system", "reminder.delivered", reminder.text);
     }
     if (due.length) saveDb();
+    // v3.9.0 optional Node-local daily Infra Check (env opt-in only;
+    // Worker-scheduled agent_task jobs are the other option — use one).
+    void runInfraDailyIfDue().catch((e) =>
+      console.warn(`[personalai] infra daily check failed: ${e.message}`));
   }, 60_000);
   cronTimer.unref?.();
 }
@@ -1725,7 +1764,9 @@ const AGENT_TASK_DEFS = [
   { type: "shell", name: "Run shell command", approvalRequired: true,
     description: "Run a shell command in the existing coding sandbox. Approval required." },
   { type: "installed_tools", name: "Installed tools", approvalRequired: false,
-    description: "Inventory of python/node/git/docker/ffmpeg etc. with versions." }
+    description: "Inventory of python/node/git/docker/ffmpeg etc. with versions." },
+  { type: "infra_check", name: "Infra check", approvalRequired: true,
+    description: "Headless-browser screenshot checks of env-configured NAS/printer/UniFi/firewall/Proxmox/speedtest pages (login if credentials configured). URLs/credentials come only from Node .env/secret refs, never job args. Approval required; daily schedule supported." }
 ];
 const AGENT_TASK_ALIASES = {
   network_speed: "net_speed", speed_test: "net_speed", speedtest: "net_speed", ping: "net_speed",
@@ -1733,7 +1774,9 @@ const AGENT_TASK_ALIASES = {
   printer: "printers", device: "devices", usb: "devices",
   screen: "screenshot", capture: "screenshot",
   py: "python", python3: "python", bash: "shell", command: "shell", exec: "shell",
-  tools: "installed_tools", inventory: "installed_tools", versions: "installed_tools"
+  tools: "installed_tools", inventory: "installed_tools", versions: "installed_tools",
+  infra: "infra_check", infracheck: "infra_check", infrastructure: "infra_check",
+  nas_check: "infra_check", network_check: "infra_check"
 };
 function normalizeAgentTaskType(value) {
   const raw = String(value ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
@@ -1764,6 +1807,14 @@ function agentTaskAvailability(type, platform = process.platform) {
       if (["scrot", "import", "grim", "gnome-screenshot"].some(commandExists))
         return { available: true, reason: "Desktop screenshot tool found (needs a running display/DISPLAY)." };
       return { available: false, reason: "No Playwright browser and no desktop screenshot tool (scrot/import/grim) in this Node — screenshot unavailable. Enable the browser profile or install scrot on a desktop VM." };
+    case "infra_check": {
+      const declared = declaredInfraCheck();
+      if (!declared.browserAvailable)
+        return { available: false, reason: "No Playwright browser on this Node — enable the browser profile (docker compose --profile browser up -d + BROWSER_WS_ENDPOINT) or the bundled-browser build, then restart. See docs/INFRA-CHECK.md." };
+      if (!declared.configuredCount)
+        return { available: false, reason: "Browser ready but no infra target configured yet. Set INFRA_NAS_URL / INFRA_PRINTER_URL / INFRA_UNIFI_URL / INFRA_FIREWALL_URL / INFRA_PROXMOX_URL / INFRA_SPEEDTEST_URL (and usernames/passwords) in the Node .env only — never in plugin files or job args. See docs/INFRA-CHECK.md." };
+      return { available: true, reason: `${declared.configuredCount} target(s) configured via Node .env (${declared.targets.filter((t) => t.configured).map((t) => t.target).join(", ")}); approval required; daily schedule supported. Node must be on/able to route to that LAN.` };
+    }
     case "python":
       return (commandExists("python3") || commandExists("python"))
         ? { available: true, reason: `${commandExists("python3") ? "python3" : "python"} found.` }
@@ -1781,7 +1832,11 @@ function agentTaskAvailability(type, platform = process.platform) {
 function declaredAgentTasks(platform = process.platform) {
   return AGENT_TASK_DEFS.map((d) => ({
     type: d.type, name: d.name, description: d.description,
-    approvalRequired: d.approvalRequired, ...agentTaskAvailability(d.type, platform)
+    approvalRequired: d.approvalRequired, ...agentTaskAvailability(d.type, platform),
+    ...(d.type === "infra_check" ? { schedule: {
+      supported: true, cadence: "daily",
+      note: "Worker daily schedule dispatching agent_task infra_check with approved:true, or Node-local INFRA_CHECK_DAILY_TIME (Yangon). Use one, not both."
+    } } : {})
   }));
 }
 // Run a fixed binary with fixed args (never a shell string) for
@@ -2033,10 +2088,411 @@ async function agentInstalledTools(args, opts) {
     summary: `🧰 Installed tools (${have.length}/${tools.length}): ${have.map((t) => `${t.name} ${t.version || ""}`.trim()).join("; ") || "none found"}.`,
     data: { tools } };
 }
+// ---------- Infra Check (v3.9.0, sanitized plugin + agent task) ----------
+/**
+ * Screenshot checks of LAN admin pages: NAS, printer, UniFi, firewall,
+ * Proxmox, speedtest. This replaces the old infra_checker.py idea with
+ * a sanitized design — that script contained plaintext passwords and
+ * was deleted; NOTHING from it (no IPs, no credentials) is recreated
+ * here. Rules, enforced in code:
+ *  - Target URLs/usernames/passwords come ONLY from Node .env vars
+ *    (INFRA_<TARGET>_URL/USERNAME/PASSWORD), whose values may in turn
+ *    be {{secret:name}} refs to encrypted Settings secrets or
+ *    {{env:NAME}} refs. Plugin files, docs and templates carry only
+ *    empty placeholders / env var NAMES.
+ *  - Job/chat args may only pick target names. Any url/host/ip/
+ *    username/password key in args is rejected — a Worker/Telegram/
+ *    chat caller can never point this at an arbitrary LAN address or
+ *    supply credentials (SSRF / credential-injection guard).
+ *  - Declarations, results, summaries, history and audit never include
+ *    URLs, IPs/hosts, usernames or passwords (sanitized); only target
+ *    name/label, configured booleans, status, text snippet, screenshot.
+ *  - Approval-gated agent task + ask-policy plugin tool. A daily
+ *    Worker schedule (approved:true at schedule creation) or the
+ *    Node-local INFRA_CHECK_DAILY_TIME env opt-in is the standing
+ *    approval for scheduled runs.
+ *  - Headless Playwright (bundled or browser-profile service), fresh
+ *    context per target, ignoreHTTPSErrors for self-signed LAN certs,
+ *    sequential, per-target timeout, one target failing never fails
+ *    the rest. Screenshots saved to Node Images; small ones inlined
+ *    base64 (screenshots[] + first as screenshotBase64) for Telegram.
+ * LAN limit: the browser runs where the Node runs. A cloud/InstaBox
+ * Node cannot see an office/home LAN; put the Node on that LAN/VLAN
+ * (or route/VPN it there) and allow the Docker bridge/browser service
+ * to reach each device. mDNS *.local often fails in containers — use
+ * a LAN IP or real DNS name in .env. See docs/INFRA-CHECK.md.
+ */
+const INFRA_TARGET_DEFS = [
+  { target: "nas", label: "NAS", envPrefix: "INFRA_NAS", login: true,
+    usernameSelectors: ['input[name="username"]', "#login-username", 'input[name="user"]'],
+    submitSelectors: ['button:has-text("Log in")', 'button:has-text("Next")'] },
+  { target: "printer", label: "Printer", envPrefix: "INFRA_PRINTER", login: false,
+    usernameSelectors: ['input[name="username"]'],
+    submitSelectors: ['button:has-text("Log in")', 'button:has-text("Login")'] },
+  { target: "unifi", label: "UniFi", envPrefix: "INFRA_UNIFI", login: true,
+    usernameSelectors: ['input[name="username"]', 'input[autocomplete="username"]'],
+    submitSelectors: ['button[type="submit"]', 'button:has-text("Sign in")'] },
+  { target: "firewall", label: "Firewall", envPrefix: "INFRA_FIREWALL", login: true,
+    usernameSelectors: ["#usernamefld", 'input[name="usernamefld"]', 'input[name="username"]'],
+    submitSelectors: ['button:has-text("Login")', 'input[type="submit"]'] },
+  { target: "proxmox", label: "Proxmox", envPrefix: "INFRA_PROXMOX", login: true,
+    usernameSelectors: ['input[name="username"]'],
+    submitSelectors: ['button:has-text("Login")'] },
+  { target: "speedtest", label: "Speedtest", envPrefix: "INFRA_SPEEDTEST", login: false,
+    usernameSelectors: [], submitSelectors: [],
+    startSelectors: ["#start-button", ".start-button", 'button:has-text("GO")',
+      'a:has-text("GO")', 'button:has-text("Start")'] }
+];
+const INFRA_TARGET_ALIASES = {
+  storage: "nas", synology: "nas", qnap: "nas", dsm: "nas",
+  print: "printer", unifi_controller: "unifi", controller: "unifi", network: "unifi",
+  fw: "firewall", pfsense: "firewall", opnsense: "firewall", fortigate: "firewall", router: "firewall",
+  pve: "proxmox", hypervisor: "proxmox",
+  speed_test: "speedtest", internet_speed: "speedtest", fast: "speedtest"
+};
+const INFRA_GENERIC_USERNAME_SELECTORS = [
+  'input[autocomplete="username"]', 'input[name*="user" i]', 'input[id*="user" i]',
+  'input[type="email"]', 'input[name="login" i]', 'input[id="login" i]'
+];
+const INFRA_PASSWORD_SELECTORS = [
+  'input[type="password"]', 'input[name*="pass" i]', 'input[id*="pass" i]'
+];
+const INFRA_GENERIC_SUBMIT_SELECTORS = [
+  'button[type="submit"]', 'input[type="submit"]', 'button:has-text("Log in")',
+  'button:has-text("Login")', 'button:has-text("Sign in")', 'button:has-text("Next")'
+];
+// Resolve {{secret:name}} (encrypted Settings secrets) and
+// {{env:NAME}} refs inside an .env value. Unknown refs -> "" (the
+// target then reports not-configured instead of leaking/using junk).
+function resolveInfraRefs(value, env = process.env) {
+  return String(value ?? "")
+    .replace(/\{\{env:([A-Z][A-Z0-9_]*)\}\}/g, (_, name) => String(env[name] ?? ""))
+    .replace(/\{\{secret:([a-zA-Z0-9_-]+)\}\}/g, (_, name) => {
+      const secret = db.secrets.find((entry) => entry.name === name);
+      if (!secret) return "";
+      try { return decryptSecret(secret.valueEncrypted); } catch { return ""; }
+    });
+}
+function infraTargetConfig(def, env = process.env) {
+  const raw = (suffix) => resolveInfraRefs(env[`${def.envPrefix}_${suffix}`] ?? "", env).trim();
+  const url = raw("URL"), username = raw("USERNAME"), password = raw("PASSWORD");
+  let parsed = null, configError = null;
+  if (url) {
+    try {
+      parsed = new URL(url);
+      if (!["http:", "https:"].includes(parsed.protocol))
+        configError = `${def.envPrefix}_URL must be http(s).`;
+      else if (parsed.username || parsed.password)
+        configError = `${def.envPrefix}_URL must not embed credentials — use ${def.envPrefix}_USERNAME/${def.envPrefix}_PASSWORD.`;
+      else if (["169.254.169.254", "metadata.google.internal"].includes(parsed.hostname.toLowerCase()))
+        configError = `${def.envPrefix}_URL points at a cloud metadata address — refused.`;
+    } catch { configError = `${def.envPrefix}_URL is not a valid URL.`; }
+  }
+  return {
+    def, target: def.target, label: def.label, url: configError ? "" : url,
+    username, password, host: parsed && !configError ? parsed.hostname : "",
+    configured: Boolean(url && !configError), configError,
+    hasCredentials: Boolean(username || password),
+    usernameSelector: raw("USERNAME_SELECTOR"), passwordSelector: raw("PASSWORD_SELECTOR"),
+    submitSelector: raw("SUBMIT_SELECTOR"), successSelector: raw("SUCCESS_SELECTOR"),
+    startSelector: raw("START_SELECTOR")
+  };
+}
+const infraConfigs = (env = process.env) => INFRA_TARGET_DEFS.map((def) => infraTargetConfig(def, env));
+function declaredInfraCheck(env = process.env) {
+  // Public declaration shape: names + booleans ONLY. No URLs/IPs,
+  // usernames, passwords, selectors or secret refs, ever.
+  const configs = infraConfigs(env);
+  const daily = infraDailyConfig(env);
+  return {
+    plugin: "plugin:infra-check:run", taskType: "infra_check",
+    approvalRequired: true, policy: "ask",
+    browserAvailable: browserAvailable(),
+    configuredCount: configs.filter((c) => c.configured).length,
+    targets: configs.map((c) => ({
+      target: c.target, label: c.label, configured: c.configured,
+      hasCredentials: c.hasCredentials,
+      envUrl: `${c.def.envPrefix}_URL`
+    })),
+    schedule: {
+      supported: true, cadence: "daily",
+      localDailyEnabled: daily.enabled, localDailyTime: daily.enabled ? daily.time : null,
+      note: "Worker daily schedule (agent_task infra_check, approved:true) OR Node-local INFRA_CHECK_DAILY_TIME=HH:MM (Asia/Yangon). Use one, not both."
+    }
+  };
+}
+function normalizeInfraTargets(args = {}, env = process.env) {
+  for (const key of Object.keys(args || {})) {
+    if (/^(url|urls|host|hostname|ip|address|username|user|password|pass|credential|credentials|secret|token)$/i.test(key)) {
+      const e = new Error(`infra_check args must not contain "${key}": target URLs/credentials come only from the Node .env (INFRA_*), never from job/chat args. Pass only {targets:[...]}.`);
+      e.code = "INFRA_ARGS_NOT_ALLOWED"; throw e;
+    }
+  }
+  let wanted = args.targets ?? args.target ?? args.checks ?? null;
+  if (typeof wanted === "string")
+    wanted = wanted.split(/[,\s]+/).filter(Boolean);
+  const configs = infraConfigs(env);
+  if (!Array.isArray(wanted) || !wanted.length
+      || wanted.some((w) => String(w).toLowerCase() === "all"))
+    return configs.filter((c) => c.configured);
+  const picked = [];
+  for (const rawName of wanted) {
+    const name = String(rawName).trim().toLowerCase().replace(/[-\s]+/g, "_");
+    const target = INFRA_TARGET_DEFS.some((d) => d.target === name) ? name : INFRA_TARGET_ALIASES[name];
+    if (!target)
+      throw new Error(`Unknown infra target "${rawName}" (expected ${INFRA_TARGET_DEFS.map((d) => d.target).join(", ")}, or all).`);
+    const cfg = configs.find((c) => c.target === target);
+    if (!picked.includes(cfg)) picked.push(cfg);
+  }
+  return picked;
+}
+function infraSanitize(text, cfg) {
+  let out = String(text ?? "");
+  for (const secret of [cfg?.password, cfg?.username, cfg?.url, cfg?.host]) {
+    if (secret && String(secret).length >= 2)
+      out = out.split(String(secret)).join("[redacted]");
+  }
+  return out.replace(/https?:\/\/[^\s"'<>]+/gi, "[url-redacted]");
+}
+async function infraFindSelector(page, selectors) {
+  if (typeof page.$ !== "function") return null;
+  for (const selector of selectors.filter(Boolean)) {
+    try { if (await page.$(selector)) return selector; } catch { /* bad selector: skip */ }
+  }
+  return null;
+}
+async function infraFill(page, selector, value) {
+  if (typeof page.fill === "function") return page.fill(selector, value, { timeout: 5000 });
+  const el = await page.$(selector);
+  if (!el) throw new Error(`field not found (${selector})`);
+  return el.fill(value);
+}
+async function infraClick(page, selector) {
+  if (typeof page.click === "function") return page.click(selector, { timeout: 5000 });
+  const el = await page.$(selector);
+  if (!el) throw new Error(`button not found (${selector})`);
+  return el.click();
+}
+const infraWait = async (page, ms) => { try { await page.waitForTimeout?.(ms); } catch {} };
+const infraSettle = async (page) => {
+  try { await page.waitForLoadState?.("networkidle", { timeout: 5000 }); } catch {}
+  await infraWait(page, 600);
+};
+let infraCheckRunning = false;
+async function agentInfraCheck(user, args, opts = {}) {
+  const env = opts.env || process.env;
+  const configs = normalizeInfraTargets(args, env); // throws on bad args/targets
+  if (!configs.length) {
+    return { status: "unavailable", ok: false,
+      summary: "🩺 Infra check unavailable: no target configured on this Node yet. Set INFRA_NAS_URL / INFRA_PRINTER_URL / INFRA_UNIFI_URL / INFRA_FIREWALL_URL / INFRA_PROXMOX_URL / INFRA_SPEEDTEST_URL (plus _USERNAME/_PASSWORD where needed) in the Node .env only, restart the app, and enable the browser profile. Guide: docs/INFRA-CHECK.md. Nothing was contacted.",
+      data: { checks: [], configuredCount: 0, targets: declaredInfraCheck(env).targets },
+      screenshots: [] };
+  }
+  if (infraCheckRunning)
+    return { status: "unavailable", ok: false,
+      summary: "🩺 Infra check already running on this Node — wait for it to finish, then retry.",
+      data: { checks: [], configuredCount: configs.length }, screenshots: [] };
+  infraCheckRunning = true;
+  const timeoutMs = clampInt(args.timeoutMs ?? env.INFRA_CHECK_TIMEOUT_MS, 30000, 5000, 120000);
+  const waitMs = clampInt(args.waitMs ?? env.INFRA_CHECK_WAIT_MS, 1500, 0, 30000);
+  const checks = [], screenshots = [];
+  let inlineBytes = 0;
+  try {
+    for (const cfg of configs) {
+      const started = Date.now();
+      const check = { target: cfg.target, label: cfg.label, configured: cfg.configured,
+        hasCredentials: cfg.hasCredentials, loginAttempted: false,
+        status: "error", ok: false, screenshot: null, screenshotBytes: 0, elapsedMs: 0 };
+      checks.push(check);
+      opts.onProgress?.({ phase: "infra_check", taskType: "infra_check",
+        detail: `Checking ${cfg.label}…`, elapsedMs: 0 });
+      if (!cfg.configured) {
+        check.status = "not_configured";
+        check.detail = cfg.configError
+          || `Set ${cfg.def.envPrefix}_URL in the Node .env to enable this target.`;
+        check.elapsedMs = Date.now() - started;
+        continue;
+      }
+      let session = null;
+      try {
+        session = opts.infraBrowserImpl
+          ? await opts.infraBrowserImpl(cfg)
+          : await getBrowserPage({ ignoreHTTPSErrors: true });
+        const page = session.page;
+        await page.goto(cfg.url, { waitUntil: "domcontentloaded", timeout: timeoutMs });
+        await infraSettle(page);
+        if (cfg.target === "speedtest") {
+          const start = await infraFindSelector(page,
+            [cfg.startSelector, ...(cfg.def.startSelectors || [])]);
+          if (start) { try { await infraClick(page, start); } catch {} }
+          await infraWait(page, clampInt(args.speedtestWaitMs ?? env.INFRA_SPEEDTEST_WAIT_MS, 15000, 0, 60000));
+          await infraSettle(page);
+        }
+        // Generic login: username (+ optional Next step) then password.
+        const passwordSelectors = [cfg.passwordSelector, ...INFRA_PASSWORD_SELECTORS];
+        let passwordField = await infraFindSelector(page, passwordSelectors);
+        const usernameField = await infraFindSelector(page,
+          [cfg.usernameSelector, ...(cfg.def.usernameSelectors || []), ...INFRA_GENERIC_USERNAME_SELECTORS]);
+        // Credential guard: never type credentials into a page that
+        // redirected to a different host than the env-configured one.
+        let redirectedHost = false;
+        try {
+          const finalHost = new URL(page.url()).hostname.toLowerCase();
+          redirectedHost = Boolean(finalHost && cfg.host
+            && finalHost !== cfg.host.toLowerCase()
+            && !finalHost.endsWith(`.${cfg.host.toLowerCase()}`));
+        } catch {}
+        if ((usernameField || passwordField) && cfg.hasCredentials && !redirectedHost) {
+          check.loginAttempted = true;
+          if (usernameField && cfg.username) await infraFill(page, usernameField, cfg.username);
+          if (!passwordField && usernameField) {
+            // Two-step login (e.g. Synology DSM): submit username first.
+            const next = await infraFindSelector(page,
+              [cfg.submitSelector, ...(cfg.def.submitSelectors || []), ...INFRA_GENERIC_SUBMIT_SELECTORS]);
+            if (next) { try { await infraClick(page, next); } catch {} }
+            await infraSettle(page);
+            passwordField = await infraFindSelector(page, passwordSelectors);
+          }
+          if (passwordField && cfg.password) await infraFill(page, passwordField, cfg.password);
+          const submit = await infraFindSelector(page,
+            [cfg.submitSelector, ...(cfg.def.submitSelectors || []), ...INFRA_GENERIC_SUBMIT_SELECTORS]);
+          if (submit) { try { await infraClick(page, submit); } catch {} }
+          else if (typeof page.keyboard?.press === "function") await page.keyboard.press("Enter");
+          await infraSettle(page);
+          await infraWait(page, waitMs);
+        } else {
+          await infraWait(page, Math.min(waitMs, 1000));
+        }
+        // Visible text snippet (sanitized) + speedtest number if present.
+        let text = "";
+        try { text = String(await page.evaluate(() => document.body?.innerText || "")); } catch {}
+        text = infraSanitize(text.replace(/\s+/g, " ").trim(), cfg);
+        if (text) check.textSnippet = text.slice(0, 1000);
+        if (cfg.target === "speedtest") {
+          const m = /([\d]+(?:\.\d+)?)\s*(Mbps|Mb\/s)/i.exec(text);
+          if (m) check.speedMbps = Number(m[1]);
+        }
+        try { check.title = infraSanitize(await page.title(), cfg).slice(0, 120); } catch {}
+        // Status: explicit success selector wins; else a password
+        // field still showing means login did not complete.
+        const stillPassword = await infraFindSelector(page, passwordSelectors);
+        if (cfg.successSelector) {
+          const found = await infraFindSelector(page, [cfg.successSelector]);
+          check.status = found ? "ok" : "check_failed";
+          check.detail = found ? "Success selector found after load/login."
+            : "Success selector not found — check the screenshot (login may have failed or the page changed).";
+        } else if (check.loginAttempted && stillPassword) {
+          check.status = "login_failed";
+          check.detail = "Login form still showing after submit — credentials may be wrong, 2FA/captcha may be required, or selectors need INFRA_*_SELECTOR overrides. Screenshot shows the page.";
+        } else if (redirectedHost && stillPassword && cfg.hasCredentials) {
+          check.status = "login_required";
+          check.detail = "Page redirected to a different host than configured, so credentials were NOT entered (safety). Check the configured URL / device redirect settings. Screenshot shows the page.";
+        } else if (!check.loginAttempted && stillPassword && cfg.def.login) {
+          check.status = "login_required";
+          check.detail = `Page reachable but needs login and no credentials are configured (${cfg.def.envPrefix}_USERNAME/${cfg.def.envPrefix}_PASSWORD in Node .env). Screenshot shows the login page.`;
+        } else {
+          check.status = "ok";
+          check.detail = check.loginAttempted ? "Logged in; page loaded." : "Page loaded (no login needed).";
+        }
+        check.ok = check.status === "ok";
+        // Screenshot (even on login failure — that is the evidence).
+        try {
+          const buf = await page.screenshot({ type: "png" });
+          const id = uid();
+          const file = path.join(DATA_DIR, "images", `${id}.png`);
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, buf);
+          db.images.push({ id, userId: user.id, prompt: `Infra check: ${cfg.label}`,
+            file: `${id}.png`, kind: "screenshot", source: `infra-check:${cfg.target}`,
+            createdAt: now() });
+          check.screenshot = `/api/images/${id}/file`;
+          check.screenshotBytes = buf.length;
+          const shot = { target: cfg.target, label: cfg.label, mime: "image/png",
+            screenshot: check.screenshot, bytes: buf.length };
+          // Inline caps keep the Worker/Telegram payload sane; every
+          // screenshot stays in Node Images regardless.
+          if (buf.length <= 2_000_000 && inlineBytes + buf.length <= 8_000_000) {
+            shot.base64 = buf.toString("base64");
+            inlineBytes += buf.length;
+          } else shot.note = "Saved in Node Images (too large to inline).";
+          screenshots.push(shot);
+        } catch (e) {
+          check.detail += ` Screenshot failed: ${infraSanitize(e.message, cfg).slice(0, 200)}`;
+        }
+      } catch (e) {
+        const message = infraSanitize(e.message, cfg);
+        if (/Playwright is not installed|Executable doesn't exist|browser.*not.*found/i.test(message)) {
+          check.status = "unavailable";
+          check.detail = "No Playwright browser on this Node. Enable the browser profile (docker compose --profile browser up -d + BROWSER_WS_ENDPOINT=ws://browser:3000/) or bundled-browser build, then restart. See docs/INFRA-CHECK.md.";
+        } else {
+          check.status = "error";
+          check.detail = `${message.slice(0, 300)} — is this Node on the same LAN/VLAN as the ${cfg.label}, and does routing/firewall allow the Docker/browser service to reach it?`;
+        }
+      } finally {
+        try { await session?.close(); } catch {}
+        check.elapsedMs = Date.now() - started;
+      }
+    }
+  } finally { infraCheckRunning = false; }
+  saveDb();
+  const okCount = checks.filter((c) => c.ok).length;
+  const icon = (c) => c.ok ? "✅" : c.status === "not_configured" || c.status === "unavailable" ? "⚪" : "⚠️";
+  const lines = checks.map((c) =>
+    `${icon(c)} ${c.label}: ${c.status}${c.speedMbps ? ` (${c.speedMbps} Mbps)` : ""}${c.screenshot ? " 📸" : ""} — ${c.detail || ""}`);
+  const summary = `🩺 Infra check (${okCount}/${checks.length} ok):\n${lines.join("\n")}`
+    + (screenshots.length ? `\n📸 ${screenshots.length} screenshot(s) attached / saved in Node Images.` : "");
+  const firstInline = screenshots.find((shot) => shot.base64);
+  return {
+    status: checks.every((c) => c.status === "unavailable") ? "unavailable" : "done",
+    ok: okCount === checks.length, summary,
+    data: { checks, configuredCount: configs.filter((c) => c.configured).length,
+      screenshotCount: screenshots.length },
+    screenshots,
+    ...(firstInline ? { screenshotBase64: firstInline.base64, screenshotMime: "image/png" } : {})
+  };
+}
+// Node-local daily option: INFRA_CHECK_DAILY_TIME=HH:MM (Asia/Yangon)
+// is the owner's standing approval. Worker daily schedules are the
+// alternative; enabling both runs the check twice.
+function infraDailyConfig(env = process.env) {
+  const time = String(env.INFRA_CHECK_DAILY_TIME || "").trim();
+  const enabled = /^([01]\d|2[0-3]):[0-5]\d$/.test(time);
+  return { enabled, time: enabled ? time : null,
+    targets: String(env.INFRA_CHECK_DAILY_TARGETS || "").trim() || "all" };
+}
+function infraDailyDue(date = new Date(), env = process.env, lastRunDate = null) {
+  const cfg = infraDailyConfig(env);
+  const yangon = new Date(date.getTime() + 6.5 * 3600 * 1000);
+  const yangonDate = yangon.toISOString().slice(0, 10);
+  const minutes = yangon.getUTCHours() * 60 + yangon.getUTCMinutes();
+  const [hh, mm] = (cfg.time || "00:00").split(":").map(Number);
+  return { due: cfg.enabled && lastRunDate !== yangonDate && minutes >= hh * 60 + mm,
+    yangonDate, time: cfg.time, targets: cfg.targets };
+}
+async function runInfraDailyIfDue(opts = {}) {
+  if (!db.infraCheck || typeof db.infraCheck !== "object") db.infraCheck = {};
+  const verdict = infraDailyDue(opts.now || new Date(), opts.env || process.env,
+    db.infraCheck.dailyLastRunDate || null);
+  if (!verdict.due) return { ran: false, ...verdict };
+  const owner = opts.user || bridgeOwner();
+  if (!owner) return { ran: false, reason: "no owner user yet", ...verdict };
+  // Mark before running: one attempt per day, no retry loop all day.
+  db.infraCheck.dailyLastRunDate = verdict.yangonDate;
+  saveDb();
+  const result = await executeAgentTask(owner, "infra_check",
+    { targets: verdict.targets },
+    { approved: true, source: "node-daily-schedule", scheduled: true,
+      env: opts.env, infraBrowserImpl: opts.infraBrowserImpl });
+  await telegramSend(result.summary).catch(() => false);
+  return { ran: true, ...verdict, result };
+}
+
 function recordAgentTask(entry) {
   if (!Array.isArray(db.agentTasks)) db.agentTasks = [];
-  const { screenshotBase64, ...rest } = entry;
-  db.agentTasks.push({ ...rest, hasScreenshot: Boolean(screenshotBase64) });
+  const { screenshotBase64, screenshots, ...rest } = entry;
+  db.agentTasks.push({ ...rest,
+    hasScreenshot: Boolean(screenshotBase64 || screenshots?.length),
+    screenshotCount: screenshots?.length || (screenshotBase64 ? 1 : 0) });
   if (db.agentTasks.length > 200) db.agentTasks = db.agentTasks.slice(-200);
   saveDb();
 }
@@ -2060,7 +2516,9 @@ async function executeAgentTask(user, taskTypeRaw, args = {}, opts = {}) {
           toolName: `Agent task: ${def.name}`,
           args: taskType === "python"
             ? { code: String(safeArgs.code || safeArgs.script || "").slice(0, 2000) }
-            : { command: String(safeArgs.command || safeArgs.cmd || "").slice(0, 500) }
+            : taskType === "infra_check"
+              ? { targets: safeArgs.targets ?? safeArgs.target ?? "all configured" }
+              : { command: String(safeArgs.command || safeArgs.cmd || "").slice(0, 500) }
         });
       } catch { decision = null; }
     }
@@ -2083,6 +2541,7 @@ async function executeAgentTask(user, taskTypeRaw, args = {}, opts = {}) {
       case "python": outcome = await agentPython(user, safeArgs, opts); break;
       case "shell": outcome = await agentShell(user, safeArgs, opts); break;
       case "installed_tools": outcome = await agentInstalledTools(safeArgs, opts); break;
+      case "infra_check": outcome = await agentInfraCheck(user, safeArgs, opts); break;
     }
   } catch (e) {
     recordAgentTask({ id: uid(), at: now(), taskType, status: "error",
@@ -2097,6 +2556,7 @@ async function executeAgentTask(user, taskTypeRaw, args = {}, opts = {}) {
     replyChunks: chunkReply(outcome.summary),
     data: outcome.data || {}, elapsedMs: Date.now() - started,
     toolsUsed: [`agent:${taskType}`],
+    ...(outcome.screenshots?.length ? { screenshots: outcome.screenshots } : {}),
     ...(outcome.screenshotBase64 ? { screenshotBase64: outcome.screenshotBase64, screenshotMime: outcome.screenshotMime || "image/png" } : {}),
     ...(outcome.screenshotNote ? { screenshotNote: outcome.screenshotNote } : {}),
     ...(opts.scheduleId ? { scheduleId: opts.scheduleId } : {}),
@@ -2105,7 +2565,8 @@ async function executeAgentTask(user, taskTypeRaw, args = {}, opts = {}) {
   recordAgentTask({ id: uid(), at: now(), taskType, status: result.status,
     source: opts.source || "bridge", jobId: opts.jobId || null,
     scheduleId: opts.scheduleId || null, summary: result.summary.slice(0, 1000),
-    elapsedMs: result.elapsedMs, screenshotBase64: result.screenshotBase64 });
+    elapsedMs: result.elapsedMs, screenshotBase64: result.screenshotBase64,
+    screenshots: result.screenshots });
   audit(user.email, "agent_task.run", `${taskType}:${result.status}`);
   saveDb();
   opts.onProgress?.({ phase: "agent_task_done", taskType, detail: result.summary.slice(0, 200), elapsedMs: result.elapsedMs });
@@ -2190,6 +2651,8 @@ function buildDeclaration(identity = NODE_IDENTITY) {
     tools: declaredTools(), connectors: declaredConnectors(),
     agentTasks: declaredAgentTasks(),
     agentCapabilities: AGENT_TASK_DEFS.map((d) => d.type),
+    // v3.9.0 Infra Check declaration (names/booleans only, no IPs/creds).
+    infraCheck: declaredInfraCheck(),
     // Internal detail for routing/model selection; stripped from the
     // heartbeat body by publicDeclaration().
     localModels, cloudModels, ollamaOnline: declarationCache.ollamaOnline,
@@ -2201,7 +2664,8 @@ const publicDeclaration = (declaration) => ({
   models: declaration.models, capabilities: declaration.capabilities,
   tools: declaration.tools || [], connectors: declaration.connectors || [],
   agentTasks: declaration.agentTasks || declaredAgentTasks(),
-  agentCapabilities: declaration.agentCapabilities || AGENT_TASK_DEFS.map((d) => d.type)
+  agentCapabilities: declaration.agentCapabilities || AGENT_TASK_DEFS.map((d) => d.type),
+  infraCheck: declaration.infraCheck || declaredInfraCheck()
 });
 async function refreshDeclaration(identity = NODE_IDENTITY, { force = false, maxAgeMs = DECLARATION_REFRESH_MS } = {}) {
   if (force || Date.now() - declarationCache.at >= maxAgeMs) {
@@ -2480,6 +2944,7 @@ function bridgeStatus() {
     capabilities: declaration.capabilities,
     declaredTools: declaration.tools, declaredConnectors: declaration.connectors,
     agentTasks: declaration.agentTasks, agentCapabilities: declaration.agentCapabilities,
+    infraCheck: declaration.infraCheck,
     declaredAt: declaration.declaredAt,
     configured: envSet.WORKER_URL && envSet.NODE_PAIRING_SECRET,
     instaboxConfigured: envSet.INSTABOX_API_KEY && envSet.INSTABOX_MACHINE_ID,
@@ -3279,12 +3744,13 @@ async function handle(req, res) {
       return send(res, 200, {
         capabilities: declaredAgentTasks(),
         agentCapabilities: AGENT_TASK_DEFS.map((d) => d.type),
+        infraCheck: declaredInfraCheck(),
         history: (db.agentTasks || []).slice(-100).reverse(),
         schedules: db.tasks.filter((t) => t.userId === user.id).map((t) => ({
           id: t.id, name: t.name, scheduleType: t.scheduleType, timeHhmm: t.timeHhmm,
           nextRunAt: t.nextRunAt, enabled: t.enabled, lastStatus: t.lastStatus, source: "node-local"
         })),
-        scheduleNote: "Scheduled Agent Tasks are created in the Worker and dispatched to this Node as agent_task jobs; the list above is this Node's local scheduled chat tasks."
+        scheduleNote: "Scheduled Agent Tasks are created in the Worker and dispatched to this Node as agent_task jobs; the list above is this Node's local scheduled chat tasks. Infra Check daily: Worker schedule (approved:true) OR Node .env INFRA_CHECK_DAILY_TIME=HH:MM (Yangon) — use one, not both."
       });
     }
     if (route === "POST /api/agent-tasks/run") {
@@ -3871,5 +4337,10 @@ module.exports = {
   _modelCallWatchdog: modelCallWatchdog,
   _executeAgentTask: executeAgentTask, _declaredAgentTasks: declaredAgentTasks,
   _normalizeAgentTaskType: normalizeAgentTaskType, _agentTaskDefs: AGENT_TASK_DEFS,
-  _runCommand: runCommand, _commandExists: commandExists
+  _runCommand: runCommand, _commandExists: commandExists,
+  // v3.9.0 Infra Check (test hooks)
+  _declaredInfraCheck: declaredInfraCheck, _infraTargetDefs: INFRA_TARGET_DEFS,
+  _normalizeInfraTargets: normalizeInfraTargets, _infraDailyDue: infraDailyDue,
+  _infraDailyConfig: infraDailyConfig, _runInfraDailyIfDue: runInfraDailyIfDue,
+  _resolveInfraRefs: resolveInfraRefs
 };

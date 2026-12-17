@@ -1,8 +1,8 @@
 {
   "name": "personalai-node",
-  "version": "3.8.0",
+  "version": "3.9.0",
   "private": true,
-  "description": "PersonalAI Node v3.8.0 \u2014 full VM/VPS edition: streaming local/cloud chat (900s timeout, progress-extended deadline, 120s no-token stall, chunked long replies), Agent Tasks (net_speed/system_info/printers/devices/screenshot/python/shell/installed_tools), tools, custom tools, MCP connectors, browser, sandbox, Worker wake bridge with progress heartbeat, fleet identity/declaration, per-job tool policies/approvals",
+  "description": "PersonalAI Node v3.9.0 \u2014 full VM/VPS edition: streaming local/cloud chat (900s timeout, progress-extended deadline, 120s no-token stall, chunked long replies), Agent Tasks (net_speed/system_info/printers/devices/screenshot/python/shell/installed_tools/infra_check), sanitized Infra Check plugin (NAS/printer/UniFi/firewall/Proxmox/speedtest Playwright screenshot checks, .env/secret-ref config only, approval-gated, daily schedule), tools, custom tools, MCP connectors, browser, sandbox, Worker wake bridge with progress heartbeat, fleet identity/declaration, per-job tool policies/approvals",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",

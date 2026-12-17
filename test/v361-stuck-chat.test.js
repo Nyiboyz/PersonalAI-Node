@@ -9,4 +9,4 @@ test("v3.7.0 bridge job before owner setup auto-creates locked system owner", ()
   const u = app._bridgeOwner(); assert.equal(u.role, "owner"); assert.equal(u.system, true);
   assert.equal(app._bridgeOwner().id, u.id);
 });
-test("v3.7.0 version", () => assert.equal(app.VERSION, "3.8.0"));
+test("v3.7.0 version", () => assert.equal(app.VERSION, "3.9.0"));

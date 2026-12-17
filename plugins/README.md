@@ -9,7 +9,10 @@ Full guide: [`../docs/PLUGINS.md`](../docs/PLUGINS.md) ·
 Manifest schema: [`plugin.schema.json`](plugin.schema.json)
 
 Examples here: `example-echo` (sandboxed JS, enabled),
-`example-webhook` (template, disabled), `example-mcp` (connector template).
+`example-webhook` (template, disabled), `example-mcp` (connector template),
+and `infra-check` (enabled, ask-policy agent-task: sanitized
+NAS/printer/UniFi/firewall/Proxmox/speedtest screenshot checks —
+config only from Node `.env`, see `../docs/INFRA-CHECK.md`).
 
 Add your own: copy a folder, edit `plugin.json`, restart the app
 (`docker compose restart app`). Broken manifests are skipped with a log

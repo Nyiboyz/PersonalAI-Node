@@ -62,7 +62,7 @@ before(async () => {
 after(() => { server.closeAllConnections?.(); mock.closeAllConnections?.(); server.close(); mock.close(); });
 
 test("v3.8.0 timeout defaults: 900s, legacy 300000 auto-upgraded, explicit kept", () => {
-  assert.equal(app.VERSION, "3.8.0");
+  assert.equal(app.VERSION, "3.9.0");
   assert.equal(app._chatConfig().timeoutMs, 900000);
   assert.equal(app._chatConfig().stallMs, 120000);
   assert.equal(app._resolveOllamaTimeoutMs(undefined), 900000);
@@ -127,9 +127,9 @@ test("declaration: agent_task capability + per-task availability/approval", () =
   const decl = app._buildDeclaration();
   assert.ok(decl.capabilities.includes("agent_task"));
   assert.deepEqual(decl.agentCapabilities,
-    ["net_speed", "system_info", "printers", "devices", "screenshot", "python", "shell", "installed_tools"]);
+    ["net_speed", "system_info", "printers", "devices", "screenshot", "python", "shell", "installed_tools", "infra_check"]);
   const pub = app._publicDeclaration(decl);
-  assert.equal(pub.agentTasks.length, 8);
+  assert.equal(pub.agentTasks.length, 9);
   assert.equal(pub.agentTasks.find((t) => t.type === "python").approvalRequired, true);
   assert.equal(pub.agentTasks.find((t) => t.type === "shell").approvalRequired, true);
   assert.equal(pub.agentTasks.find((t) => t.type === "net_speed").approvalRequired, false);
@@ -273,7 +273,7 @@ test("bridge agent_task job end-to-end + scheduled echo + unknown type", async (
 
 test("API: GET /api/agent-tasks history+schedules, POST run approval gate", async () => {
   const list = await (await fetch(base + "/api/agent-tasks", { headers: { Cookie: ownerCookie } })).json();
-  assert.equal(list.capabilities.length, 8);
+  assert.equal(list.capabilities.length, 9);
   assert.ok(list.history.length >= 5, "history recorded");
   assert.ok(list.history.every((h) => !h.screenshotBase64), "no base64 in history");
   assert.ok(Array.isArray(list.schedules) && /Worker/.test(list.scheduleNote));
@@ -299,7 +299,7 @@ test("installer/compose/UI static audit v3.8.0", () => {
   const compose = fs.readFileSync(path.join(root, "docker-compose.yml"), "utf8");
   assert.match(compose, /OLLAMA_TIMEOUT_MS: "\$\{OLLAMA_TIMEOUT_MS:-900000\}"/);
   const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
-  for (const needle of ["VM Edition v3.8.0", "renderAgent", "runAgentTask", "/api/agent-tasks",
+  for (const needle of ["VM Edition v3.9.0", "renderAgent", "runAgentTask", "/api/agent-tasks",
     "approvalModal", "Agent task history", "Declared capabilities", "300s cut-off", "toast("])
     assert.ok(html.includes(needle), `UI missing: ${needle}`);
 });

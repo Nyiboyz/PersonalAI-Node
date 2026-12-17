@@ -159,7 +159,7 @@ node. See [docs/FLEET-SETUP.md](docs/FLEET-SETUP.md).
 > tools. Never commit, screenshot, paste or share it. If it leaks, rotate it
 > in the Worker and on every node.
 
-## Agent Tasks (v3.8.0)
+## Agent Tasks (v3.8.0, infra_check v3.9.0)
 
 The Worker/Telegram can dispatch diagnostics and approved code to this
 machine as bridge jobs of type `agent_task`
@@ -180,6 +180,7 @@ scheduled chat tasks alongside. The heartbeat declares capability
 | `python` | Python code in the sandbox dir, timeout/output caps, python3 detection | **yes** |
 | `shell` | Shell command in the existing coding sandbox | **yes** |
 | `installed_tools` | python/node/git/docker/ffmpeg/… versions inventory | no |
+| `infra_check` | NAS/printer/UniFi/firewall/Proxmox/speedtest screenshot checks (headless Playwright, login if configured) | **yes** |
 
 Python/shell never run unapproved: the payload must carry
 `approved: true` (set by the Worker after owner approval / schedule
@@ -189,6 +190,25 @@ structured `{agentTask, taskType, status: done|unavailable, ok,
 summary, replyChunks, data, elapsedMs, screenshotBase64?}` so Telegram
 gets a readable summary (chunked) plus the screenshot image. History
 (without base64) is kept on the Node and shown in the UI.
+
+### Infra Check plugin (v3.9.0, sanitized)
+
+`plugins/infra-check/` adds the approval-gated `infra_check` task +
+ask-policy tool `plugin:infra-check:run`: headless-Playwright
+screenshot checks of NAS, printer, UniFi, firewall, Proxmox and
+speedtest pages, logging in where credentials are configured.
+**Target URLs/usernames/passwords come only from the Node `.env`**
+(`INFRA_*_URL/USERNAME/PASSWORD`, optionally `{{secret:name}}` refs
+to encrypted Settings secrets) — plugin files/docs/templates contain
+only empty placeholders and env var names, job args may only pick
+target names (URLs/credentials in args are rejected), and
+declarations/results/history never include IPs or credentials.
+Results return per-target status + `screenshots[]` (first also as
+`screenshotBase64`) for Worker/Telegram. Daily schedule: Worker
+schedule with `approved:true`, or Node-local
+`INFRA_CHECK_DAILY_TIME=HH:MM` (Yangon) — use one. The Node/browser
+must be on (or routed to) that LAN; a cloud/InstaBox Node cannot see
+a private LAN. Full setup + limits: [docs/INFRA-CHECK.md](docs/INFRA-CHECK.md).
 
 ## Access the Node web UI
 
